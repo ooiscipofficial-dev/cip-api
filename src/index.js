@@ -539,11 +539,24 @@ export default {
           const councils = councilResult.results || [];
           const allInitiatives = await env.initiatives_db.prepare("SELECT * FROM initiatives ORDER BY councilId, createdAt, title").all();
           const initiatives = allInitiatives.results || [];
+          const [leadRows, leadStudentRows, contributorRows, reportRows, collaborationRows] = await Promise.all([
+            env.initiatives_db.prepare("SELECT initiativeId, type, councilName, name, role, class, section FROM initiative_leads").all(),
+            env.initiatives_db.prepare("SELECT initiativeId, name, role, class, section FROM initiative_lead_students").all(),
+            env.initiatives_db.prepare("SELECT initiativeId, name, role, class, section FROM initiative_contributors").all(),
+            env.initiatives_db.prepare("SELECT initiativeId, content, createdAt FROM progress_reports ORDER BY createdAt").all(),
+            env.initiatives_db.prepare("SELECT initiativeId, councilId FROM initiative_collaborations").all(),
+          ]);
+          const leads = leadRows.results || [];
+          const leadStudents = leadStudentRows.results || [];
+          const contributors = contributorRows.results || [];
+          const reports = reportRows.results || [];
+          const collaborations = collaborationRows.results || [];
+          const councilNames = new Map(councils.map(council => [council.id, council.name]));
           const lines = [
             "Council Innovation Platform — public year summary source",
             "Academic year: 2026-27",
             `Generated: ${new Date().toISOString()}`,
-            "Student contributor names and credentials are intentionally excluded.",
+            "This is a fresh public-data export. Account credentials and private manager-only comments are excluded.",
             "Head of Councils initiatives are operational records and are never included in council impact-score calculations.",
             "",
           ];
@@ -561,15 +574,25 @@ export default {
             if (council.mission) lines.push(`Mission: ${council.mission}`);
             if (council.achievement) lines.push(`Achievement: ${council.achievement}`);
             rows.forEach(item => {
-              lines.push(`- ${item.title || "Untitled initiative"} | Status: ${item.status || "Not specified"} | Type: ${item.initiativeType || "Not specified"} | Execution date: ${item.executionDate || item.executedOn || "Not recorded"} | Marked successful: ${isTruthyFlag(item.isSuccessful) ? "Yes" : "No"}`);
-              for (const [label, value] of [["Summary", item.summary], ["Description", item.description], ["Objectives", item.objectives], ["Expected outcomes", item.expectedOutcomes], ["Success note", item.successNote]]) {
-                if (value) lines.push(`  ${label}: ${String(value).replace(/\s+/g, " ").trim()}`);
+              lines.push(`INITIATIVE: ${item.title || "Untitled initiative"}`);
+              lines.push(`ID: ${item.id} | Status: ${item.status || "Not specified"} | Type: ${item.initiativeType || "Not specified"}`);
+              lines.push(`Created: ${item.createdAt || "Not recorded"} | Last updated: ${item.updatedAt || "Not recorded"} | Execution date: ${item.executionDate || item.executedOn || "Not recorded"}`);
+              lines.push(`Marked successful: ${isTruthyFlag(item.isSuccessful) ? "Yes" : "No"} | Success visible publicly: ${isTruthyFlag(item.successVisible) ? "Yes" : "No"} | Executed on time: ${item.executedOnTime == null ? "Not recorded" : isTruthyFlag(item.executedOnTime) ? "Yes" : "No"}`);
+              for (const [label, value] of [["Description", item.description], ["Details", item.detailsMarkdown], ["Objectives", item.objectives], ["Expected outcomes", item.expectedOutcomes], ["Registration form", item.registrationFormUrl], ["Completion note", item.successNote]]) {
+                if (value) lines.push(`${label}: ${String(value).trim()}`);
               }
+              leads.filter(lead => lead.initiativeId === item.id).forEach(lead => lines.push(`Lead: ${[lead.name, lead.role, lead.class && `Class ${lead.class}`, lead.section && `Section ${lead.section}`, lead.councilName && `Council: ${lead.councilName}`].filter(Boolean).join(" | ") || lead.type || "Not specified"}`));
+              leadStudents.filter(person => person.initiativeId === item.id).forEach(person => lines.push(`Student lead: ${[person.name, person.role, person.class && `Class ${person.class}`, person.section && `Section ${person.section}`].filter(Boolean).join(" | ")}`));
+              contributors.filter(person => person.initiativeId === item.id).forEach(person => lines.push(`Contributor: ${[person.name, person.role, person.class && `Class ${person.class}`, person.section && `Section ${person.section}`].filter(Boolean).join(" | ")}`));
+              reports.filter(report => report.initiativeId === item.id).forEach(report => lines.push(`Progress update (${report.createdAt || "date not recorded"}): ${String(report.content || "").trim()}`));
+              const partners = collaborations.filter(link => link.initiativeId === item.id).map(link => councilNames.get(link.councilId) || link.councilId);
+              if (partners.length) lines.push(`Collaborating councils: ${[...new Set(partners)].join(", ")}`);
+              lines.push("");
             });
             lines.push("");
           }
           if (!councilId) lines.splice(4, 0, `Platform initiative records: ${platformTotal}`);
-          return new Response(lines.join("\n"), { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=60", "Access-Control-Allow-Origin": "*" } });
+          return new Response(lines.join("\n"), { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store, no-cache, must-revalidate", "Access-Control-Allow-Origin": "*" } });
         } catch (err) {
           return new Response(`Summary unavailable: ${err.message}`, { status: 500, headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
         }
