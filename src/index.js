@@ -19,19 +19,21 @@ function clampScore(value, min = 0, max = 100) {
 
 function calculateImpactScore(data = {}) {
   const initiatives = data.initiatives || [];
+  const weightOf = (i) => (isTruthyFlag(i?.isCollaboration) ? 0.25 : 1.0);
   const approved = data.approvedList || data.approved || initiatives.filter(i => String(i.status || "").toLowerCase() === "approved");
   const successful = data.successfulInitiatives || initiatives.filter(i => isTruthyFlag(i.isSuccessful));
   const rejected = data.rejectedList || data.rejected || initiatives.filter(i => String(i.status || "").toLowerCase() === "rejected");
   const rawBase = Number(data.baseScore ?? data.info?.baseScore ?? 0);
   const base = Number.isFinite(rawBase) ? clampScore(rawBase, 0, 50) : 0;
 
-  const activity = Math.min(initiatives.length * 0.5, 10);
-  const approval = Math.min(approved.length * 1.0, 10);
-  const execution = Math.min(successful.length * 3.0, 30);
-  const rejectionPenalty = Math.min(rejected.length * 1.5, 15);
+  const activity = Math.min(initiatives.reduce((sum, i) => sum + 0.5 * weightOf(i), 0), 10);
+  const approval = Math.min(approved.reduce((sum, i) => sum + 1.0 * weightOf(i), 0), 10);
+  const execution = Math.min(successful.reduce((sum, i) => sum + 3.0 * weightOf(i), 0), 30);
+  const rejectionPenalty = Math.min(rejected.filter(i => !isTruthyFlag(i?.isCollaboration)).length * 1.5, 15);
 
   const today = new Date().toISOString().split("T")[0];
   const overdue = initiatives.filter(i =>
+    !isTruthyFlag(i?.isCollaboration) &&
     i.executionDate &&
     i.executionDate < today &&
     !isTruthyFlag(i.isSuccessful)
