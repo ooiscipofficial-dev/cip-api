@@ -56,3 +56,9 @@ CREATE TABLE activity_audit (
   activeSeconds INTEGER DEFAULT 0,
   createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE hoc_sections (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  sections TEXT NOT NULL DEFAULT '[]',
+  updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP
+);

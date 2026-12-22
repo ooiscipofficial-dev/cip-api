@@ -63,6 +63,7 @@ let councilIconColumnReady = false;
 let staffCredentialsSchemaReady = false;
 let councilBannersSchemaReady = false;
 let memberSessionsSchemaReady = false;
+let hocSectionsSchemaReady = false;
 
 async function ensureStaffCredentialsSchema(env) {
   if (staffCredentialsSchemaReady) return;
@@ -86,6 +87,14 @@ async function ensureMemberSessionsSchema(env) {
     "CREATE TABLE IF NOT EXISTS member_sessions (token TEXT PRIMARY KEY, councilId TEXT NOT NULL, expiresAt DATETIME NOT NULL)"
   ).run();
   memberSessionsSchemaReady = true;
+}
+
+async function ensureHocSectionsSchema(env) {
+  if (hocSectionsSchemaReady) return;
+  await env.councils_db.prepare(
+    "CREATE TABLE IF NOT EXISTS hoc_sections (id INTEGER PRIMARY KEY CHECK (id = 1), sections TEXT NOT NULL DEFAULT '[]', updatedAt DATETIME DEFAULT CURRENT_TIMESTAMP)"
+  ).run();
+  hocSectionsSchemaReady = true;
 }
 
 async function ensureCouncilFeedbackColumn(env) {
@@ -223,7 +232,23 @@ function isManagerRequest(request) {
 function isHocRequest(request) {
   const auth = request.headers.get("Authorization") || "";
   const token = auth.replace(/^Bearer\s+/i, "").trim();
-  return token.startsWith("hoc_");
+  return token.startsWith("hoc_") || token.startsWith("hcs_");
+}
+
+async function getHocCouncilId(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.replace(/^Bearer\s+/i, "").trim();
+  if (!token.startsWith("hoc_") && !token.startsWith("hcs_")) return "";
+  await ensureMemberSessionsSchema(env);
+  const session = await env.resources_db.prepare(
+    "SELECT councilId FROM member_sessions WHERE token = ? AND expiresAt > CURRENT_TIMESTAMP"
+  ).bind(token).first();
+  return session?.councilId === 'head-of-councils' ? session.councilId : "";
+}
+
+async function hocOwnsCouncil(request, env, councilId) {
+  if (!isHocRequest(request)) return true;
+  return (await getHocCouncilId(request, env)) === String(councilId || '').trim();
 }
 
 function isTeacherRequest(request) {
@@ -378,57 +403,65 @@ export default {
       if (path === "/api/login/hoc" && method === "POST") {
         const { username, password } = await readBody();
         await ensureStaffCredentialsSchema(env);
-        let hoc = await env.councils_db.prepare(
-          "SELECT username, name FROM staff_credentials WHERE staffType = 'hoc' AND username = ? AND password = ?"
+        const hoc = await env.councils_db.prepare(
+          "SELECT username, name, staffType FROM staff_credentials WHERE staffType IN ('hoc', 'hoc_secretary') AND username = ? AND password = ?"
         ).bind(String(username || "").trim(), String(password || "")).first();
-
-        // Seed the prior default once so the manager can replace it in Staff Credentials.
-        const anyHoc = await env.councils_db.prepare("SELECT id FROM staff_credentials WHERE staffType = 'hoc' LIMIT 1").first();
-        if (!anyHoc) {
+        if (hoc) {
           await env.councils_db.prepare(
-            "INSERT INTO staff_credentials (staffType, username, password, name) VALUES ('hoc', 'hoc', 'hoc-access-2026', 'Head of Councils')"
+            "INSERT INTO councils (id, name, color, mission, achievement, updatedAt) VALUES ('head-of-councils', 'Head of Councils', '#3451b2', 'Coordinating collaboration and shared student initiatives across councils.', 'Council-wide planning and delivery.', CURRENT_TIMESTAMP) ON CONFLICT(id) DO NOTHING"
           ).run();
-          hoc = String(username || "").trim() === "hoc" && String(password || "") === "hoc-access-2026"
-            ? { username: "hoc", name: "Head of Councils" }
-            : null;
+          const type = hoc.staffType === 'hoc_secretary' ? 'hoc_secretary' : 'hoc';
+          const token = `${type === 'hoc' ? 'hoc_' : 'hcs_'}${crypto.randomUUID()}`;
+          await ensureMemberSessionsSchema(env);
+          await env.resources_db.prepare(
+            "INSERT INTO member_sessions (token, councilId, expiresAt) VALUES (?, 'head-of-councils', datetime('now', '+30 days'))"
+          ).bind(token).run();
+          await ensureActivityAuditSchema(env);
+          await env.councils_db.prepare(
+            "INSERT INTO activity_audit (councilId, actorName, actorUsername, actorType, action) VALUES ('head-of-councils', ?, ?, ?, 'Logged in')"
+          ).bind(hoc.name || hoc.username, hoc.username, type).run();
+          return json({ success: true, token, session: { type, role: type, councilId: 'head-of-councils', name: hoc.name || hoc.username, username: hoc.username } });
         }
-        if (hoc) return json({ success: true, token: "hoc_" + crypto.randomUUID(), session: { type: "hoc", role: "hoc", name: hoc.name || "Head of Councils", username: hoc.username } });
         return json({ success: false, error: "Invalid Head of Councils Credentials" }, 401);
       }
 
       if (path === "/api/hoc/credentials" && method === "GET") {
         if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
         await ensureStaffCredentialsSchema(env);
-        let hoc = await env.councils_db.prepare(
-          "SELECT username, password, name FROM staff_credentials WHERE staffType = 'hoc' ORDER BY id ASC LIMIT 1"
-        ).first();
-        if (!hoc) {
-          await env.councils_db.prepare(
-            "INSERT INTO staff_credentials (staffType, username, password, name) VALUES ('hoc', 'hoc', 'hoc-access-2026', 'Head of Councils')"
-          ).run();
-          hoc = { username: "hoc", password: "hoc-access-2026", name: "Head of Councils" };
-        }
-        return json({ credential: hoc });
+        const { results = [] } = await env.councils_db.prepare(
+          "SELECT id, staffType, username, password, name FROM staff_credentials WHERE staffType IN ('hoc', 'hoc_secretary') ORDER BY staffType, id"
+        ).all();
+        const slots = ['hoc', 'hoc', 'hoc_secretary', 'hoc_secretary'];
+        const credentials = slots.map((staffType, index) => {
+          const item = results.filter(row => row.staffType === staffType)[index % 2];
+          return item || { id: `slot-${staffType}-${index}`, staffType, username: '', password: '', name: '' };
+        });
+        return json({ credentials });
       }
 
       if (path === "/api/hoc/credentials" && method === "POST") {
         if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
-        const { username, password, name = "Head of Councils" } = await readBody();
-        const cleanUsername = String(username || "").trim();
-        const cleanPassword = String(password || "");
-        if (!cleanUsername || !cleanPassword) return json({ error: "USERNAME_AND_PASSWORD_REQUIRED" }, 400);
+        const { credentials = [] } = await readBody();
+        if (!Array.isArray(credentials)) return json({ error: "INVALID_CREDENTIALS" }, 400);
+        const clean = credentials.map(item => ({
+          staffType: item?.staffType === 'hoc_secretary' ? 'hoc_secretary' : 'hoc',
+          username: String(item?.username || '').trim(),
+          password: String(item?.password || ''),
+          name: String(item?.name || '').trim(),
+        }));
+        if (clean.length !== 4 || clean.filter(item => item.staffType === 'hoc').length !== 2 || clean.filter(item => item.staffType === 'hoc_secretary').length !== 2 || clean.some(item => !item.username || !item.password || !item.name)) return json({ error: "FOUR_HOC_CREDENTIALS_REQUIRED" }, 400);
+        if (new Set(clean.map(item => item.username.toLowerCase())).size !== clean.length) return json({ error: "DUPLICATE_USERNAME" }, 400);
         await ensureStaffCredentialsSchema(env);
         try {
-          await env.councils_db.batch([
-            env.councils_db.prepare("DELETE FROM staff_credentials WHERE staffType = 'hoc'"),
-            env.councils_db.prepare(
-              "INSERT INTO staff_credentials (staffType, username, password, name) VALUES ('hoc', ?, ?, ?)"
-            ).bind(cleanUsername, cleanPassword, String(name || "Head of Councils").trim()),
-          ]);
+          const statements = [env.councils_db.prepare("DELETE FROM staff_credentials WHERE staffType IN ('hoc', 'hoc_secretary')")];
+          clean.forEach(item => statements.push(env.councils_db.prepare(
+            "INSERT INTO staff_credentials (staffType, username, password, name) VALUES (?, ?, ?, ?)"
+          ).bind(item.staffType, item.username, item.password, item.name)));
+          await env.councils_db.batch(statements);
         } catch (error) {
           return json({ error: "HOC_CREDENTIALS_SAVE_FAILED", details: error.message }, 400);
         }
-        return json({ success: true, credential: { username: cleanUsername, name: String(name || "Head of Councils").trim() } });
+        return json({ success: true, credentials: clean });
       }
 
       if (path === "/api/teacher/credentials" && method === "GET") {
@@ -467,12 +500,11 @@ export default {
       if (path === "/api/hoc/sections" && method === "GET") {
         try {
           if (!isPrivilegedRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
-          const row = await env.councils_db.prepare(
-            "SELECT mission FROM councils WHERE id = 'head-of-councils'"
-          ).first();
+          await ensureHocSectionsSchema(env);
+          const row = await env.councils_db.prepare("SELECT sections FROM hoc_sections WHERE id = 1").first();
           let sections = [];
-          if (row?.mission) {
-            try { sections = JSON.parse(row.mission); } catch { sections = []; }
+          if (row?.sections) {
+            try { sections = JSON.parse(row.sections); } catch { sections = []; }
           }
           return json({ sections: Array.isArray(sections) ? sections : [] });
         } catch (err) {
@@ -485,9 +517,9 @@ export default {
           if (!isPrivilegedRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
           const { sections = [] } = await readBody();
           if (!Array.isArray(sections)) return json({ error: "INVALID_SECTIONS" }, 400);
+          await ensureHocSectionsSchema(env);
           await env.councils_db.prepare(
-            "INSERT INTO councils (id, name, mission, updatedAt) VALUES ('head-of-councils', 'Head of Councils', ?, CURRENT_TIMESTAMP) " +
-            "ON CONFLICT(id) DO UPDATE SET mission = excluded.mission, updatedAt = CURRENT_TIMESTAMP"
+            "INSERT INTO hoc_sections (id, sections, updatedAt) VALUES (1, ?, CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET sections = excluded.sections, updatedAt = CURRENT_TIMESTAMP"
           ).bind(JSON.stringify(sections)).run();
           return json({ success: true, sections });
         } catch (err) {
@@ -495,14 +527,71 @@ export default {
         }
       }
 
-      // HOC sessions are read-only outside their own section editor.
+      if (path === "/api/public/year-summary" && method === "GET") {
+        try {
+          const councilId = String(url.searchParams.get("councilId") || "").trim();
+          const councilQuery = councilId
+            ? "SELECT id, name, mission, achievement FROM councils WHERE id = ? AND id != 'system'"
+            : "SELECT id, name, mission, achievement FROM councils WHERE id != 'system' ORDER BY name COLLATE NOCASE";
+          const councilResult = councilId
+            ? await env.councils_db.prepare(councilQuery).bind(councilId).all()
+            : await env.councils_db.prepare(councilQuery).all();
+          const councils = councilResult.results || [];
+          const allInitiatives = await env.initiatives_db.prepare("SELECT * FROM initiatives ORDER BY councilId, createdAt, title").all();
+          const initiatives = allInitiatives.results || [];
+          const lines = [
+            "Council Innovation Platform — public year summary source",
+            "Academic year: 2026-27",
+            `Generated: ${new Date().toISOString()}`,
+            "Student contributor names and credentials are intentionally excluded.",
+            "Head of Councils initiatives are operational records and are never included in council impact-score calculations.",
+            "",
+          ];
+          let platformTotal = 0;
+          for (const council of councils) {
+            const rows = initiatives.filter(item => item.councilId === council.id);
+            platformTotal += rows.length;
+            const pending = rows.filter(item => String(item.status || "").toLowerCase() === "pending").length;
+            const approved = rows.filter(item => String(item.status || "").toLowerCase() === "approved").length;
+            const successful = rows.filter(item => isTruthyFlag(item.isSuccessful)).length;
+            const score = council.id === "head-of-councils"
+              ? "Not scored"
+              : `${calculateImpactScore({ initiatives: rows, pendingList: rows.filter(item => String(item.status || "").toLowerCase() === "pending"), approvedList: rows.filter(item => String(item.status || "").toLowerCase() === "approved"), rejectedList: rows.filter(item => String(item.status || "").toLowerCase() === "rejected"), successfulInitiatives: rows.filter(item => isTruthyFlag(item.isSuccessful)) })}/100`;
+            lines.push(`${council.name} | Score: ${score} | Initiatives: ${rows.length} | Pending: ${pending} | Approved: ${approved} | Marked successful: ${successful}`);
+            if (council.mission) lines.push(`Mission: ${council.mission}`);
+            if (council.achievement) lines.push(`Achievement: ${council.achievement}`);
+            rows.forEach(item => {
+              lines.push(`- ${item.title || "Untitled initiative"} | Status: ${item.status || "Not specified"} | Type: ${item.initiativeType || "Not specified"} | Execution date: ${item.executionDate || item.executedOn || "Not recorded"} | Marked successful: ${isTruthyFlag(item.isSuccessful) ? "Yes" : "No"}`);
+              for (const [label, value] of [["Summary", item.summary], ["Description", item.description], ["Objectives", item.objectives], ["Expected outcomes", item.expectedOutcomes], ["Success note", item.successNote]]) {
+                if (value) lines.push(`  ${label}: ${String(value).replace(/\s+/g, " ").trim()}`);
+              }
+            });
+            lines.push("");
+          }
+          if (!councilId) lines.splice(4, 0, `Platform initiative records: ${platformTotal}`);
+          return new Response(lines.join("\n"), { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=60", "Access-Control-Allow-Origin": "*" } });
+        } catch (err) {
+          return new Response(`Summary unavailable: ${err.message}`, { status: 500, headers: { "Content-Type": "text/plain; charset=utf-8", "Access-Control-Allow-Origin": "*" } });
+        }
+      }
+
+      // HOC sessions are limited to their own council workspace and HOC records.
       if (isHocRequest(request)) {
+        if (!await getHocCouncilId(request, env)) return json({ error: "HOC_SESSION_INVALID" }, 401);
         const allowedHocRead = method === "GET" && [
           "/api/councils/all",
+          "/api/councils/full",
           "/api/council/data",
           "/api/hoc/sections",
+          "/api/activity/monthly",
+          "/api/activity/yearly",
+          "/api/banners",
         ].includes(path);
-        const allowedHocWrite = method === "POST" && path === "/api/hoc/sections";
+        const allowedHocWrite = method === "POST" && [
+          "/api/hoc/sections", "/api/council/save", "/api/council/timeline/save", "/api/drive/link",
+          "/api/initiatives/save", "/api/initiatives/approve", "/api/initiatives/reject", "/api/initiatives/complete",
+          "/api/initiatives/comment", "/api/initiatives/comment/delete", "/api/initiatives/delete", "/api/initiatives/collaborators", "/api/activity/track", "/api/council/analysis/save",
+        ].includes(path) || method === "POST" && path === "/api/banners";
         if (!allowedHocRead && !allowedHocWrite) return json({ error: "HOC_READ_ONLY" }, 403);
       }
 
@@ -540,8 +629,9 @@ export default {
           const body = await readBody();
           const councilId = String(body.councilId || "").trim();
           const memberCouncilId = await getMemberCouncilId(request, env);
+          const hocCouncilId = await getHocCouncilId(request, env);
           const managerOrTeacher = isManagerOrTeacherRequest(request);
-          if (!managerOrTeacher && (!memberCouncilId || memberCouncilId !== councilId)) return json({ error: "UNAUTHORIZED" }, 401);
+          if (!managerOrTeacher && memberCouncilId !== councilId && hocCouncilId !== councilId) return json({ error: "UNAUTHORIZED" }, 401);
           const title = String(body.title || "").trim();
           const message = String(body.message || "").trim();
           if (!councilId || !title || !message) return json({ error: "BANNER_FIELDS_REQUIRED" }, 400);
@@ -550,7 +640,7 @@ export default {
           if (!council) return json({ error: "COUNCIL_NOT_FOUND" }, 404);
           await ensureCouncilBannersSchema(env);
           const banner = {
-            id: crypto.randomUUID(),
+            id: String(body.id || crypto.randomUUID()).trim(),
             councilId,
             councilName: council.name || councilId,
             title,
@@ -558,15 +648,38 @@ export default {
             isSiteWide: body.isSiteWide ? 1 : 0,
             createdBy: String(body.createdBy || "").trim().slice(0, 100),
           };
-          await env.resources_db.prepare(
-            "INSERT INTO council_banners (id, councilId, councilName, title, message, isSiteWide, createdBy, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)"
-          ).bind(banner.id, banner.councilId, banner.councilName, banner.title, banner.message, banner.isSiteWide, banner.createdBy).run();
+          const existing = await env.resources_db.prepare("SELECT councilId FROM council_banners WHERE id = ?").bind(banner.id).first();
+          if (existing && existing.councilId !== councilId) return json({ error: "BANNER_COUNCIL_MISMATCH" }, 403);
+          if (existing) {
+            await env.resources_db.prepare(
+              "UPDATE council_banners SET title = ?, message = ?, isSiteWide = ?, createdBy = ?, createdAt = CURRENT_TIMESTAMP WHERE id = ? AND councilId = ?"
+            ).bind(banner.title, banner.message, banner.isSiteWide, banner.createdBy, banner.id, councilId).run();
+          } else {
+            await env.resources_db.prepare(
+              "INSERT INTO council_banners (id, councilId, councilName, title, message, isSiteWide, createdBy, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)"
+            ).bind(banner.id, banner.councilId, banner.councilName, banner.title, banner.message, banner.isSiteWide, banner.createdBy).run();
+          }
           const saved = await env.resources_db.prepare(
             "SELECT id, councilId, councilName, title, message, isSiteWide, createdBy, createdAt FROM council_banners WHERE id = ?"
           ).bind(banner.id).first();
           return json({ success: true, banner: saved });
         } catch (err) {
           return json({ error: "BANNER_SAVE_FAILED", details: err.message }, 500);
+        }
+      }
+
+      if (path === "/api/banners" && method === "DELETE") {
+        try {
+          const { id } = await readBody();
+          const banner = await env.resources_db.prepare("SELECT councilId FROM council_banners WHERE id = ?").bind(String(id || "")).first();
+          if (!banner) return json({ error: "BANNER_NOT_FOUND" }, 404);
+          const memberCouncilId = await getMemberCouncilId(request, env);
+          const hocCouncilId = await getHocCouncilId(request, env);
+          if (!isManagerOrTeacherRequest(request) && memberCouncilId !== banner.councilId && hocCouncilId !== banner.councilId) return json({ error: "UNAUTHORIZED" }, 401);
+          await env.resources_db.prepare("DELETE FROM council_banners WHERE id = ?").bind(id).run();
+          return json({ success: true });
+        } catch (err) {
+          return json({ error: "BANNER_DELETE_FAILED", details: err.message }, 500);
         }
       }
 
@@ -589,6 +702,8 @@ export default {
         try {
           await ensureActivityAuditSchema(env);
           const { councilId = '', initiativeId = '', actorName = '', actorUsername = '', actorType = 'member', action, activeSeconds = 0 } = await request.json();
+          const hocCouncilId = await getHocCouncilId(request, env);
+          if (isHocRequest(request) && councilId !== hocCouncilId) return json({ error: "UNAUTHORIZED" }, 403);
           if (!action) return json({ error: "MISSING_ACTION" }, 400);
           await env.councils_db.prepare(
             "INSERT INTO activity_audit (councilId, initiativeId, actorName, actorUsername, actorType, action, activeSeconds) VALUES (?, ?, ?, ?, ?, ?, ?)"
@@ -610,27 +725,29 @@ export default {
 
       if (path === "/api/activity/monthly" && method === "GET") {
         try {
-          if (!isManagerOrTeacherRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+          const hocCouncilId = await getHocCouncilId(request, env);
+          if (!isManagerOrTeacherRequest(request) && !hocCouncilId) return json({ error: "UNAUTHORIZED" }, 401);
           await ensureActivityAuditSchema(env);
           const month = url.searchParams.get("month") || new Date().toISOString().slice(0, 7);
           if (!/^\d{4}-\d{2}$/.test(month)) return json({ error: "INVALID_MONTH" }, 400);
           const { results = [] } = await env.councils_db.prepare(
             "SELECT * FROM activity_audit WHERE strftime('%Y-%m', createdAt) = ? ORDER BY createdAt DESC, id DESC"
           ).bind(month).all();
-          return json({ activity: results });
+          return json({ activity: hocCouncilId ? results.filter(item => item.councilId === hocCouncilId) : results });
         } catch (err) { return json({ error: "ACTIVITY_MONTHLY_FAILED", details: err.message }, 500); }
       }
 
       if (path === "/api/activity/yearly" && method === "GET") {
         try {
-          if (!isManagerOrTeacherRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+          const hocCouncilId = await getHocCouncilId(request, env);
+          if (!isManagerOrTeacherRequest(request) && !hocCouncilId) return json({ error: "UNAUTHORIZED" }, 401);
           await ensureActivityAuditSchema(env);
           const year = url.searchParams.get("year") || new Date().toISOString().slice(0, 4);
           if (!/^\d{4}$/.test(year)) return json({ error: "INVALID_YEAR" }, 400);
           const { results = [] } = await env.councils_db.prepare(
             "SELECT * FROM activity_audit WHERE strftime('%Y', createdAt) = ? ORDER BY createdAt DESC, id DESC"
           ).bind(year).all();
-          return json({ activity: results });
+          return json({ activity: hocCouncilId ? results.filter(item => item.councilId === hocCouncilId) : results });
         } catch (err) { return json({ error: "ACTIVITY_YEARLY_FAILED", details: err.message }, 500); }
       }
 
@@ -653,6 +770,7 @@ export default {
           const councilId = scope === "global" ? "" : String(rawCouncilId || "").trim();
           if (scope === "global" && !isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
           if (scope === "council" && !councilId) return json({ error: "MISSING_COUNCIL_ID" }, 400);
+          if (scope === "council" && !await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
           let parsed;
           try { parsed = new URL(String(driveUrl || "")); } catch { return json({ error: "INVALID_DRIVE_URL" }, 400); }
           if (parsed.protocol !== "https:" || !/(^|\.)drive\.google\.com$/i.test(parsed.hostname)) return json({ error: "INVALID_DRIVE_URL" }, 400);
@@ -672,7 +790,7 @@ export default {
           await ensureCouncilIconColumn(env);
           // 1. Fetch all core councils
           const { results: councils } = await env.councils_db.prepare(
-            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme, iconUrl FROM councils WHERE id NOT IN ('system', 'head-of-councils')"
+            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme, iconUrl FROM councils WHERE id != 'system'"
           ).all();
 
           // 2. Fetch all related data in BULK (minimizing D1 roundtrips)
@@ -752,7 +870,8 @@ export default {
               timelineEvents: allTimelineEvents.filter(e => e.councilId === id),
               calendarEvents
             };
-            councilRecord.impactScore = calculateImpactScore(councilRecord);
+            councilRecord.impactScore = id === 'head-of-councils' ? null : calculateImpactScore(councilRecord);
+            if (id === 'head-of-councils') councilRecord.info.mission = 'Coordinating collaboration and shared student initiatives across councils.';
             councilRecord.info.impactScore = councilRecord.impactScore;
             fullData[id] = councilRecord;
           }
@@ -794,6 +913,7 @@ export default {
       // ─── 4.2 GET COUNCIL DATA ────────────────────────────────────────────
       if (path === "/api/council/data" && method === "GET") {
         const id = url.searchParams.get("id");
+        if (isHocRequest(request) && !await hocOwnsCouncil(request, env, id)) return json({ error: "UNAUTHORIZED" }, 403);
 
         try {
           await ensureCouncilFeedbackColumn(env);
@@ -940,7 +1060,7 @@ export default {
             status: i.status,
             initiativeId: i.id
           }));
-          const impactScore = calculateImpactScore({
+          const impactScore = id === 'head-of-councils' ? null : calculateImpactScore({
             initiatives,
             pendingList,
             approvedList,
@@ -955,7 +1075,7 @@ export default {
             id: council.id,
             impactScore,
             info: {
-              mission: council.mission,
+              mission: id === 'head-of-councils' ? 'Coordinating collaboration and shared student initiatives across councils.' : council.mission,
               achievement: council.achievement,
               homepage: council.homepage,
               feedbackFormUrl: council.feedbackFormUrl || '',
@@ -1049,6 +1169,7 @@ export default {
       if (path === "/api/council/save" && method === "POST") {
         try {
           const body = await request.json();
+          if (!await hocOwnsCouncil(request, env, body.id)) return json({ error: "UNAUTHORIZED" }, 403);
           await ensureCouncilFeedbackColumn(env);
           await ensureCouncilCardThemeColumn(env);
           await ensureCouncilIconColumn(env);
@@ -1308,7 +1429,8 @@ export default {
       if (path.includes("/padlets") && method === "POST") {
         try {
           const pathParts = path.split('/');
-          const councilId = pathParts[3];
+          const councilId = pathParts[2] === 'councils' ? pathParts[3] : pathParts[3];
+          if (!await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
           const { padlets } = await readBody();
 
           // Upsert padlets into resources_db
@@ -1360,6 +1482,7 @@ export default {
             contributors = [],
             collaboratingCouncils
           } = await request.json();
+          if (!await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
 
           const existingRow = await env.initiatives_db.prepare(
             "SELECT councilId FROM initiatives WHERE id = ?"
@@ -1456,7 +1579,7 @@ export default {
       // ─── 8.5 MANAGER: UPDATE COLLABORATING COUNCILS ───────────────────
       if (path === "/api/initiatives/collaborators" && method === "POST") {
         try {
-          if (!isManagerOrTeacherRequest(request)) {
+          if (!isManagerOrTeacherRequest(request) && !isHocRequest(request)) {
             return json({ error: "UNAUTHORIZED" }, 401);
           }
           await ensureInitiativeCollaborationSchema(env);
@@ -1470,6 +1593,7 @@ export default {
           if (!existing) {
             return json({ error: "INITIATIVE_NOT_FOUND" }, 404);
           }
+          if (!await hocOwnsCouncil(request, env, existing.councilId)) return json({ error: "UNAUTHORIZED" }, 403);
 
           const normalizedCollabs = normalizeCollaboratingCouncils(collaboratingCouncils, existing.councilId);
           await env.initiatives_db.prepare(
@@ -1501,6 +1625,7 @@ export default {
         try {
           await ensureInitiativeAuditColumns(env);
           const { councilId, initiativeId, reviewData } = await request.json();
+          if (!await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
           const { note, name } = normalizeReviewData(reviewData);
 
           const existing = await env.initiatives_db.prepare(
@@ -1532,6 +1657,7 @@ export default {
         try {
           await ensureInitiativeAuditColumns(env);
           const { councilId, initiativeId, reason } = await request.json();
+          if (!await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
           const { note, name } = normalizeReviewData(reason);
 
           const existing = await env.initiatives_db.prepare(
@@ -1563,6 +1689,7 @@ export default {
         try {
           await ensureInitiativeAuditColumns(env);
           const { councilId, initiativeId, executedOnTime, successNote, completedBy } = await request.json();
+          if (!await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
 
           const initiative = await env.initiatives_db.prepare(
             "SELECT * FROM initiatives WHERE id = ? AND councilId = ?"
@@ -1597,6 +1724,9 @@ export default {
       if (path === "/api/initiatives/comment" && method === "POST") {
         try {
           const { councilId, initiativeId, comment } = await request.json();
+          if (!await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
+          const ownedInitiative = await env.initiatives_db.prepare("SELECT councilId FROM initiatives WHERE id = ?").bind(initiativeId).first();
+          if (!ownedInitiative || ownedInitiative.councilId !== councilId) return json({ error: "INITIATIVE_NOT_FOUND" }, 404);
 
           // comment is either string or object { text, author }
           const commentText = typeof comment === 'string' ? comment : comment.text;
@@ -1616,6 +1746,12 @@ export default {
       if (path === "/api/initiatives/comment/delete" && method === "POST") {
         try {
           const { commentId } = await request.json();
+          if (isHocRequest(request)) {
+            const hocCouncilId = await getHocCouncilId(request, env);
+            const comment = await env.initiatives_db.prepare("SELECT initiativeId FROM manager_comments WHERE id = ?").bind(commentId).first();
+            const initiative = comment ? await env.initiatives_db.prepare("SELECT councilId FROM initiatives WHERE id = ?").bind(comment.initiativeId).first() : null;
+            if (!initiative || initiative.councilId !== hocCouncilId) return json({ error: "UNAUTHORIZED" }, 403);
+          }
 
           await env.initiatives_db.prepare(
             "DELETE FROM manager_comments WHERE id = ?"
@@ -1631,6 +1767,7 @@ export default {
       if (path === "/api/initiatives/delete" && method === "POST") {
         try {
           const { councilId, initiativeId } = await request.json();
+          if (!await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
 
           // Delete related records first
           await env.initiatives_db.prepare("DELETE FROM manager_comments WHERE initiativeId = ?").bind(initiativeId).run();
@@ -1711,6 +1848,7 @@ export default {
       if (path === "/api/council/analysis/save" && method === "POST") {
         try {
           const { councilId, summary, strengths, risks, focus } = await request.json();
+          if (!await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
           await env.resources_db.prepare(
             "INSERT INTO strategic_analysis (councilId, summary, strengths, risks, focus, updatedAt) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP) " +
             "ON CONFLICT(councilId) DO UPDATE SET summary=excluded.summary, strengths=excluded.strengths, risks=excluded.risks, focus=excluded.focus, updatedAt=excluded.updatedAt"
@@ -1725,6 +1863,7 @@ export default {
       if (path === "/api/council/timeline/save" && method === "POST") {
         try {
           const { councilId, events } = await request.json();
+          if (!await hocOwnsCouncil(request, env, councilId)) return json({ error: "UNAUTHORIZED" }, 403);
           // Clear and replace
           await env.resources_db.prepare("DELETE FROM timeline_events WHERE councilId = ?").bind(councilId).run();
           const statements = events.map(ev => {
