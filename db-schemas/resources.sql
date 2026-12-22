@@ -29,3 +29,20 @@ CREATE TABLE documents (
   uploadedBy TEXT,
   createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE council_banners (
+  id TEXT PRIMARY KEY,
+  councilId TEXT NOT NULL,
+  councilName TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  isSiteWide INTEGER NOT NULL DEFAULT 0,
+  createdBy TEXT NOT NULL DEFAULT '',
+  createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE member_sessions (
+  token TEXT PRIMARY KEY,
+  councilId TEXT NOT NULL,
+  expiresAt DATETIME NOT NULL
+);

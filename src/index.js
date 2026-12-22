@@ -61,6 +61,8 @@ let councilFeedbackColumnReady = false;
 let councilCardThemeColumnReady = false;
 let councilIconColumnReady = false;
 let staffCredentialsSchemaReady = false;
+let councilBannersSchemaReady = false;
+let memberSessionsSchemaReady = false;
 
 async function ensureStaffCredentialsSchema(env) {
   if (staffCredentialsSchemaReady) return;
@@ -68,6 +70,22 @@ async function ensureStaffCredentialsSchema(env) {
     "CREATE TABLE IF NOT EXISTS staff_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, staffType TEXT NOT NULL, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', createdAt DATETIME DEFAULT CURRENT_TIMESTAMP)"
   ).run();
   staffCredentialsSchemaReady = true;
+}
+
+async function ensureCouncilBannersSchema(env) {
+  if (councilBannersSchemaReady) return;
+  await env.resources_db.prepare(
+    "CREATE TABLE IF NOT EXISTS council_banners (id TEXT PRIMARY KEY, councilId TEXT NOT NULL, councilName TEXT NOT NULL DEFAULT '', title TEXT NOT NULL, message TEXT NOT NULL, isSiteWide INTEGER NOT NULL DEFAULT 0, createdBy TEXT NOT NULL DEFAULT '', createdAt DATETIME DEFAULT CURRENT_TIMESTAMP)"
+  ).run();
+  councilBannersSchemaReady = true;
+}
+
+async function ensureMemberSessionsSchema(env) {
+  if (memberSessionsSchemaReady) return;
+  await env.resources_db.prepare(
+    "CREATE TABLE IF NOT EXISTS member_sessions (token TEXT PRIMARY KEY, councilId TEXT NOT NULL, expiresAt DATETIME NOT NULL)"
+  ).run();
+  memberSessionsSchemaReady = true;
 }
 
 async function ensureCouncilFeedbackColumn(env) {
@@ -214,6 +232,17 @@ function isTeacherRequest(request) {
   return token.startsWith("tch_");
 }
 
+async function getMemberCouncilId(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.replace(/^Bearer\s+/i, "").trim();
+  if (!token.startsWith("mbr_")) return "";
+  await ensureMemberSessionsSchema(env);
+  const session = await env.resources_db.prepare(
+    "SELECT councilId FROM member_sessions WHERE token = ? AND expiresAt > CURRENT_TIMESTAMP"
+  ).bind(token).first();
+  return session?.councilId || "";
+}
+
 function isManagerOrTeacherRequest(request) {
   return isManagerRequest(request) || isTeacherRequest(request);
 }
@@ -306,8 +335,15 @@ export default {
           "INSERT INTO activity_audit (councilId, actorName, actorUsername, actorType, action) VALUES (?, ?, ?, 'member', 'Logged in')"
         ).bind(targetId, credResult.name || username, username).run();
 
+        await ensureMemberSessionsSchema(env);
+        const memberToken = `mbr_${crypto.randomUUID()}`;
+        await env.resources_db.prepare(
+          "INSERT INTO member_sessions (token, councilId, expiresAt) VALUES (?, ?, datetime('now', '+30 days'))"
+        ).bind(memberToken, targetId).run();
+
         return json({
           success: true,
+          token: memberToken,
           session: {
             type: 'member',
             username,
@@ -481,6 +517,57 @@ export default {
           "/api/system/wipe",
         ].includes(path) || (path === "/api/system/settings" && method === "POST");
         if (managerOnly) return json({ error: "TEACHER_ACCESS_RESTRICTED" }, 403);
+      }
+
+      if (path === "/api/banners" && method === "GET") {
+        try {
+          await ensureCouncilBannersSchema(env);
+          const councilId = String(url.searchParams.get("councilId") || "").trim();
+          const query = councilId
+            ? "SELECT id, councilId, councilName, title, message, isSiteWide, createdBy, createdAt FROM council_banners WHERE isSiteWide = 1 OR councilId = ? ORDER BY createdAt DESC, rowid DESC LIMIT 20"
+            : "SELECT id, councilId, councilName, title, message, isSiteWide, createdBy, createdAt FROM council_banners WHERE isSiteWide = 1 ORDER BY createdAt DESC, rowid DESC LIMIT 20";
+          const result = councilId
+            ? await env.resources_db.prepare(query).bind(councilId).all()
+            : await env.resources_db.prepare(query).all();
+          return json({ banners: result.results || [] });
+        } catch (err) {
+          return json({ error: "BANNERS_FETCH_FAILED", details: err.message }, 500);
+        }
+      }
+
+      if (path === "/api/banners" && method === "POST") {
+        try {
+          const body = await readBody();
+          const councilId = String(body.councilId || "").trim();
+          const memberCouncilId = await getMemberCouncilId(request, env);
+          const managerOrTeacher = isManagerOrTeacherRequest(request);
+          if (!managerOrTeacher && (!memberCouncilId || memberCouncilId !== councilId)) return json({ error: "UNAUTHORIZED" }, 401);
+          const title = String(body.title || "").trim();
+          const message = String(body.message || "").trim();
+          if (!councilId || !title || !message) return json({ error: "BANNER_FIELDS_REQUIRED" }, 400);
+          if (title.length > 100 || message.length > 600) return json({ error: "BANNER_TOO_LONG" }, 400);
+          const council = await env.councils_db.prepare("SELECT name FROM councils WHERE id = ?").bind(councilId).first();
+          if (!council) return json({ error: "COUNCIL_NOT_FOUND" }, 404);
+          await ensureCouncilBannersSchema(env);
+          const banner = {
+            id: crypto.randomUUID(),
+            councilId,
+            councilName: council.name || councilId,
+            title,
+            message,
+            isSiteWide: body.isSiteWide ? 1 : 0,
+            createdBy: String(body.createdBy || "").trim().slice(0, 100),
+          };
+          await env.resources_db.prepare(
+            "INSERT INTO council_banners (id, councilId, councilName, title, message, isSiteWide, createdBy, createdAt) VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)"
+          ).bind(banner.id, banner.councilId, banner.councilName, banner.title, banner.message, banner.isSiteWide, banner.createdBy).run();
+          const saved = await env.resources_db.prepare(
+            "SELECT id, councilId, councilName, title, message, isSiteWide, createdBy, createdAt FROM council_banners WHERE id = ?"
+          ).bind(banner.id).first();
+          return json({ success: true, banner: saved });
+        } catch (err) {
+          return json({ error: "BANNER_SAVE_FAILED", details: err.message }, 500);
+        }
       }
 
       // ─── 3. GET ALL COUNCILS (BASIC) ───────────────────────────────────

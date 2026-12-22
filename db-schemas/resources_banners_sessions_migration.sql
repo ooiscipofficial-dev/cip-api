@@ -1,0 +1,16 @@
+CREATE TABLE IF NOT EXISTS council_banners (
+  id TEXT PRIMARY KEY,
+  councilId TEXT NOT NULL,
+  councilName TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  message TEXT NOT NULL,
+  isSiteWide INTEGER NOT NULL DEFAULT 0,
+  createdBy TEXT NOT NULL DEFAULT '',
+  createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS member_sessions (
+  token TEXT PRIMARY KEY,
+  councilId TEXT NOT NULL,
+  expiresAt DATETIME NOT NULL
+);
