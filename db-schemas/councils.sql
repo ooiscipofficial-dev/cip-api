@@ -52,6 +52,7 @@ CREATE TABLE activity_audit (
   actorName TEXT,
   actorUsername TEXT,
   actorType TEXT,
+  actorRole TEXT,
   action TEXT NOT NULL,
   activeSeconds INTEGER DEFAULT 0,
   createdAt DATETIME DEFAULT CURRENT_TIMESTAMP

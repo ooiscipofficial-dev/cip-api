@@ -305,8 +305,12 @@ function deduplicateInitiatives(initiatives = []) {
 
 async function ensureActivityAuditSchema(env) {
   await env.councils_db.prepare(
-    "CREATE TABLE IF NOT EXISTS activity_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, councilId TEXT, initiativeId TEXT, actorName TEXT, actorUsername TEXT, actorType TEXT, action TEXT NOT NULL, activeSeconds INTEGER DEFAULT 0, createdAt DATETIME DEFAULT CURRENT_TIMESTAMP)"
+    "CREATE TABLE IF NOT EXISTS activity_audit (id INTEGER PRIMARY KEY AUTOINCREMENT, councilId TEXT, initiativeId TEXT, actorName TEXT, actorUsername TEXT, actorType TEXT, actorRole TEXT, action TEXT NOT NULL, activeSeconds INTEGER DEFAULT 0, createdAt DATETIME DEFAULT CURRENT_TIMESTAMP)"
   ).run();
+  const columns = await env.councils_db.prepare("PRAGMA table_info(activity_audit)").all();
+  if (!(columns.results || []).some(column => column.name === "actorRole")) {
+    await env.councils_db.prepare("ALTER TABLE activity_audit ADD COLUMN actorRole TEXT").run();
+  }
 }
 
 async function ensureDriveLinksSchema(env) {
@@ -357,8 +361,8 @@ export default {
 
         await ensureActivityAuditSchema(env);
         await env.councils_db.prepare(
-          "INSERT INTO activity_audit (councilId, actorName, actorUsername, actorType, action) VALUES (?, ?, ?, 'member', 'Logged in')"
-        ).bind(targetId, credResult.name || username, username).run();
+          "INSERT INTO activity_audit (councilId, actorName, actorUsername, actorType, actorRole, action) VALUES (?, ?, ?, 'member', ?, 'Logged in')"
+        ).bind(targetId, credResult.name || username, username, credResult.role || 'member').run();
 
         await ensureMemberSessionsSchema(env);
         const memberToken = `mbr_${crypto.randomUUID()}`;
@@ -727,13 +731,13 @@ export default {
       if (path === "/api/activity/track" && method === "POST") {
         try {
           await ensureActivityAuditSchema(env);
-          const { councilId = '', initiativeId = '', actorName = '', actorUsername = '', actorType = 'member', action, activeSeconds = 0 } = await request.json();
+          const { councilId = '', initiativeId = '', actorName = '', actorUsername = '', actorType = 'member', actorRole = '', action, activeSeconds = 0 } = await request.json();
           const hocCouncilId = await getHocCouncilId(request, env);
           if (isHocRequest(request) && councilId !== hocCouncilId) return json({ error: "UNAUTHORIZED" }, 403);
           if (!action) return json({ error: "MISSING_ACTION" }, 400);
           await env.councils_db.prepare(
-            "INSERT INTO activity_audit (councilId, initiativeId, actorName, actorUsername, actorType, action, activeSeconds) VALUES (?, ?, ?, ?, ?, ?, ?)"
-          ).bind(councilId, initiativeId, actorName, actorUsername, actorType, action, Math.max(0, Math.min(Number(activeSeconds) || 0, 86400))).run();
+            "INSERT INTO activity_audit (councilId, initiativeId, actorName, actorUsername, actorType, actorRole, action, activeSeconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+          ).bind(councilId, initiativeId, actorName, actorUsername, actorType, actorRole, action, Math.max(0, Math.min(Number(activeSeconds) || 0, 86400))).run();
           return json({ success: true });
         } catch (err) { return json({ error: "ACTIVITY_TRACK_FAILED", details: err.message }, 500); }
       }
@@ -757,9 +761,9 @@ export default {
           const month = url.searchParams.get("month") || new Date().toISOString().slice(0, 7);
           if (!/^\d{4}-\d{2}$/.test(month)) return json({ error: "INVALID_MONTH" }, 400);
           const { results = [] } = await env.councils_db.prepare(
-            "SELECT * FROM activity_audit WHERE strftime('%Y-%m', createdAt) = ? ORDER BY createdAt DESC, id DESC"
+            "SELECT a.*, COALESCE(NULLIF(a.actorRole, ''), c.role, a.actorType, 'Member') AS actorRole, councils.name AS councilName FROM activity_audit a LEFT JOIN credentials c ON c.councilId = a.councilId AND lower(c.username) = lower(a.actorUsername) LEFT JOIN councils ON councils.id = a.councilId WHERE strftime('%Y-%m', a.createdAt) = ? ORDER BY a.createdAt DESC, a.id DESC"
           ).bind(month).all();
-          return json({ activity: hocCouncilId ? results.filter(item => item.councilId === hocCouncilId) : results });
+          return json({ activity: results });
         } catch (err) { return json({ error: "ACTIVITY_MONTHLY_FAILED", details: err.message }, 500); }
       }
 
@@ -771,9 +775,9 @@ export default {
           const year = url.searchParams.get("year") || new Date().toISOString().slice(0, 4);
           if (!/^\d{4}$/.test(year)) return json({ error: "INVALID_YEAR" }, 400);
           const { results = [] } = await env.councils_db.prepare(
-            "SELECT * FROM activity_audit WHERE strftime('%Y', createdAt) = ? ORDER BY createdAt DESC, id DESC"
+            "SELECT a.*, COALESCE(NULLIF(a.actorRole, ''), c.role, a.actorType, 'Member') AS actorRole, councils.name AS councilName FROM activity_audit a LEFT JOIN credentials c ON c.councilId = a.councilId AND lower(c.username) = lower(a.actorUsername) LEFT JOIN councils ON councils.id = a.councilId WHERE strftime('%Y', a.createdAt) = ? ORDER BY a.createdAt DESC, a.id DESC"
           ).bind(year).all();
-          return json({ activity: hocCouncilId ? results.filter(item => item.councilId === hocCouncilId) : results });
+          return json({ activity: results });
         } catch (err) { return json({ error: "ACTIVITY_YEARLY_FAILED", details: err.message }, 500); }
       }
 
