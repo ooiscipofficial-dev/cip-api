@@ -90,3 +90,12 @@ CREATE TABLE initiative_status_history (
   changedAt DATETIME DEFAULT CURRENT_TIMESTAMP,
   FOREIGN KEY (initiativeId) REFERENCES initiatives(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS initiative_collaborations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  initiativeId TEXT NOT NULL,
+  councilId TEXT NOT NULL,
+  createdAt DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE(initiativeId, councilId),
+  FOREIGN KEY (initiativeId) REFERENCES initiatives(id) ON DELETE CASCADE
+);

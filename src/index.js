@@ -68,6 +68,31 @@ async function ensureCouncilFeedbackColumn(env) {
 
 let initiativeAuditColumnsReady = false;
 let initiativePeopleSchemaReady = false;
+let initiativeCollaborationSchemaReady = false;
+
+function normalizeCollaboratingCouncils(list, ownerCouncilId) {
+  if (!Array.isArray(list)) return [];
+  const owner = String(ownerCouncilId || "").trim().toLowerCase();
+  return [...new Set(
+    list
+      .map(item => String(item || "").trim().toLowerCase())
+      .filter(cid => cid && cid !== owner)
+  )];
+}
+
+async function ensureInitiativeCollaborationSchema(env) {
+  if (initiativeCollaborationSchemaReady) return;
+  await env.initiatives_db.prepare(
+    "CREATE TABLE IF NOT EXISTS initiative_collaborations (" +
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+    "initiativeId TEXT NOT NULL, " +
+    "councilId TEXT NOT NULL, " +
+    "createdAt DATETIME DEFAULT CURRENT_TIMESTAMP, " +
+    "UNIQUE(initiativeId, councilId), " +
+    "FOREIGN KEY (initiativeId) REFERENCES initiatives(id) ON DELETE CASCADE)"
+  ).run();
+  initiativeCollaborationSchemaReady = true;
+}
 
 async function ensureInitiativeAuditColumns(env) {
   if (initiativeAuditColumnsReady) return;
@@ -344,19 +369,32 @@ export default {
           const { results: allInitiatives } = await env.initiatives_db.prepare("SELECT * FROM initiatives").all();
           const { results: allComments } = await env.initiatives_db.prepare("SELECT * FROM manager_comments").all();
           await ensureInitiativePeopleSchema(env);
+          await ensureInitiativeCollaborationSchema(env);
           const { results: allLeads } = await env.initiatives_db.prepare("SELECT * FROM initiative_leads").all();
           const { results: allLeadStudents } = await env.initiatives_db.prepare("SELECT * FROM initiative_lead_students").all();
           const { results: allContributors } = await env.initiatives_db.prepare("SELECT * FROM initiative_contributors").all();
           const { results: allReports } = await env.initiatives_db.prepare("SELECT * FROM progress_reports").all();
+          const { results: allCollaborations } = await env.initiatives_db.prepare("SELECT * FROM initiative_collaborations").all();
           const { results: allPadlets } = await env.resources_db.prepare("SELECT * FROM padlets").all();
           const { results: allProjects } = await env.resources_db.prepare("SELECT * FROM projects").all();
           const { results: allAnalysis } = await env.resources_db.prepare("SELECT * FROM strategic_analysis").all();
           const { results: allTimelineEvents } = await env.resources_db.prepare("SELECT * FROM timeline_events ORDER BY eventDate ASC").all();
+          const collabByInitiative = new Map();
+          const collabByCouncil = new Map();
+          for (const row of allCollaborations) {
+            if (!collabByInitiative.has(row.initiativeId)) collabByInitiative.set(row.initiativeId, []);
+            collabByInitiative.get(row.initiativeId).push(row.councilId);
+            if (!collabByCouncil.has(row.councilId)) collabByCouncil.set(row.councilId, new Set());
+            collabByCouncil.get(row.councilId).add(row.initiativeId);
+          }
           const fullData = {};
 
           for (const c of councils) {
             const id = c.id;
-            const initiatives = deduplicateInitiatives(allInitiatives.filter(i => i.councilId === id));
+            const collabSet = collabByCouncil.get(id) || new Set();
+            const initiatives = deduplicateInitiatives(
+              allInitiatives.filter(i => i.councilId === id || collabSet.has(i.id))
+            ).map(raw => ({ ...raw }));
             
             // Hydrate initiatives
             for (let init of initiatives) {
@@ -367,6 +405,9 @@ export default {
               init.lead.mainStudents = allLeadStudents.filter(student => student.initiativeId === init.id);
               init.contributors = allContributors.filter(con => con.initiativeId === init.id);
               init.progressReports = allReports.filter(r => r.initiativeId === init.id);
+              init.collaboratingCouncils = normalizeCollaboratingCouncils(collabByInitiative.get(init.id) || [], init.councilId);
+              init.leadCouncilId = init.councilId;
+              init.isCollaboration = init.councilId !== id;
               init.execution = [
                 { phase: "Planning", note: "Strategy and resource mapping.", status: "Completed" },
                 { phase: "Execution", note: "Active deployment.", status: status === 'approved' ? 'Completed' : 'In Progress' },
@@ -465,42 +506,61 @@ export default {
             });
           }
 
-          // Get initiatives from initiatives_db
+          await ensureInitiativeCollaborationSchema(env);
+          // Get initiatives owned by or collaborated on by this council
           const initiativesResult = await env.initiatives_db.prepare(
-            "SELECT * FROM initiatives WHERE councilId = ? AND status IN ('approved', 'pending', 'rejected')"
-          ).bind(id).all();
+            "SELECT DISTINCT i.* FROM initiatives i " +
+            "LEFT JOIN initiative_collaborations ic ON ic.initiativeId = i.id " +
+            "WHERE (i.councilId = ? OR ic.councilId = ?) AND i.status IN ('approved', 'pending', 'rejected')"
+          ).bind(id, id).all();
 
           const initiatives = deduplicateInitiatives(initiativesResult?.results || []);
 
           // Get manager comments
           const commentsResult = await env.initiatives_db.prepare(
-            "SELECT mc.id, mc.initiativeId, mc.comment as text, mc.createdBy as author, mc.createdAt as date " +
+            "SELECT DISTINCT mc.id, mc.initiativeId, mc.comment as text, mc.createdBy as author, mc.createdAt as date " +
             "FROM manager_comments mc JOIN initiatives i ON mc.initiativeId = i.id " +
-            "WHERE i.councilId = ?"
-          ).bind(id).all();
+            "LEFT JOIN initiative_collaborations ic ON ic.initiativeId = i.id " +
+            "WHERE i.councilId = ? OR ic.councilId = ?"
+          ).bind(id, id).all();
           
           const allComments = commentsResult?.results || [];
           
           await ensureInitiativePeopleSchema(env);
 
-          // Get leads for all initiatives of this council
+          // Get leads for all initiatives of this council (owned or collaborated)
           const { results: allLeads } = await env.initiatives_db.prepare(
-            "SELECT il.* FROM initiative_leads il JOIN initiatives i ON il.initiativeId = i.id WHERE i.councilId = ?"
-          ).bind(id).all();
+            "SELECT DISTINCT il.* FROM initiative_leads il JOIN initiatives i ON il.initiativeId = i.id " +
+            "LEFT JOIN initiative_collaborations ic ON ic.initiativeId = i.id " +
+            "WHERE i.councilId = ? OR ic.councilId = ?"
+          ).bind(id, id).all();
 
           const { results: allLeadStudents } = await env.initiatives_db.prepare(
-            "SELECT ils.* FROM initiative_lead_students ils JOIN initiatives i ON ils.initiativeId = i.id WHERE i.councilId = ?"
-          ).bind(id).all();
+            "SELECT DISTINCT ils.* FROM initiative_lead_students ils JOIN initiatives i ON ils.initiativeId = i.id " +
+            "LEFT JOIN initiative_collaborations ic ON ic.initiativeId = i.id " +
+            "WHERE i.councilId = ? OR ic.councilId = ?"
+          ).bind(id, id).all();
 
-          // Get contributors for all initiatives of this council
+          // Get contributors for all initiatives of this council (owned or collaborated)
           const { results: allContributors } = await env.initiatives_db.prepare(
-            "SELECT ic.* FROM initiative_contributors ic JOIN initiatives i ON ic.initiativeId = i.id WHERE i.councilId = ?"
-          ).bind(id).all();
+            "SELECT DISTINCT icn.* FROM initiative_contributors icn JOIN initiatives i ON icn.initiativeId = i.id " +
+            "LEFT JOIN initiative_collaborations ic ON ic.initiativeId = i.id " +
+            "WHERE i.councilId = ? OR ic.councilId = ?"
+          ).bind(id, id).all();
 
           // Get progress reports
           const { results: allReports } = await env.initiatives_db.prepare(
-            "SELECT pr.* FROM progress_reports pr JOIN initiatives i ON pr.initiativeId = i.id WHERE i.councilId = ?"
-          ).bind(id).all();
+            "SELECT DISTINCT pr.* FROM progress_reports pr JOIN initiatives i ON pr.initiativeId = i.id " +
+            "LEFT JOIN initiative_collaborations ic ON ic.initiativeId = i.id " +
+            "WHERE i.councilId = ? OR ic.councilId = ?"
+          ).bind(id, id).all();
+
+          // Get all collaborations for these initiatives
+          const { results: allCollaborations } = await env.initiatives_db.prepare(
+            "SELECT DISTINCT ic2.* FROM initiative_collaborations ic2 JOIN initiatives i ON ic2.initiativeId = i.id " +
+            "LEFT JOIN initiative_collaborations ic ON ic.initiativeId = i.id " +
+            "WHERE i.councilId = ? OR ic.councilId = ?"
+          ).bind(id, id).all();
 
           for (let init of initiatives) {
             const status = String(init.status || "").toLowerCase();
@@ -510,6 +570,12 @@ export default {
             init.lead.mainStudents = allLeadStudents.filter(student => student.initiativeId === init.id);
             init.contributors = allContributors.filter(c => c.initiativeId === init.id);
             init.progressReports = allReports.filter(r => r.initiativeId === init.id);
+            init.collaboratingCouncils = normalizeCollaboratingCouncils(
+              allCollaborations.filter(col => col.initiativeId === init.id).map(col => col.councilId),
+              init.councilId
+            );
+            init.leadCouncilId = init.councilId;
+            init.isCollaboration = init.councilId !== id;
             
             // Format for frontend expectations
             init.execution = [
@@ -755,6 +821,7 @@ export default {
           const { councilId } = await request.json();
           if (!councilId || councilId === "system") return json({ error: "INVALID_COUNCIL" }, 400);
           await ensureInitiativePeopleSchema(env);
+          await ensureInitiativeCollaborationSchema(env);
           const { results: initiativeRows = [] } = await env.initiatives_db.prepare(
             "SELECT id FROM initiatives WHERE councilId = ?"
           ).bind(councilId).all();
@@ -766,8 +833,10 @@ export default {
             env.initiatives_db.prepare("DELETE FROM initiative_leads WHERE initiativeId = ?").bind(id),
             env.initiatives_db.prepare("DELETE FROM initiative_lead_students WHERE initiativeId = ?").bind(id),
             env.initiatives_db.prepare("DELETE FROM initiative_contributors WHERE initiativeId = ?").bind(id),
+            env.initiatives_db.prepare("DELETE FROM initiative_collaborations WHERE initiativeId = ?").bind(id),
             env.initiatives_db.prepare("DELETE FROM initiatives WHERE id = ?").bind(id),
           ]);
+          await env.initiatives_db.prepare("DELETE FROM initiative_collaborations WHERE councilId = ?").bind(councilId).run();
           if (initiativeStatements.length) await env.initiatives_db.batch(initiativeStatements);
           await env.councils_db.batch([
             env.councils_db.prepare("DELETE FROM members WHERE councilId = ?").bind(councilId),
@@ -938,6 +1007,7 @@ export default {
         try {
           await ensureInitiativeAuditColumns(env);
           await ensureInitiativePeopleSchema(env);
+          await ensureInitiativeCollaborationSchema(env);
           const {
             councilId,
             id,
@@ -960,15 +1030,21 @@ export default {
             reviewedBy,
             dateReviewed,
             lead,
-            contributors = []
+            contributors = [],
+            collaboratingCouncils
           } = await request.json();
+
+          const existingRow = await env.initiatives_db.prepare(
+            "SELECT councilId FROM initiatives WHERE id = ?"
+          ).bind(id).first();
+          const ownerCouncilId = existingRow?.councilId || councilId;
 
           await env.initiatives_db.prepare(
             "INSERT INTO initiatives (id, councilId, title, description, detailsMarkdown, objectives, expectedOutcomes, registrationFormUrl, initiativeType, executionDate, status, isSuccessful, successVisible, executedOnTime, successNote, completedAt, completedBy, managerNote, reviewedBy, dateReviewed, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) " +
             "ON CONFLICT(id) DO UPDATE SET title = excluded.title, description = excluded.description, detailsMarkdown = excluded.detailsMarkdown, objectives = excluded.objectives, expectedOutcomes = excluded.expectedOutcomes, registrationFormUrl = excluded.registrationFormUrl, initiativeType = excluded.initiativeType, executionDate = excluded.executionDate, status = excluded.status, isSuccessful = excluded.isSuccessful, successVisible = excluded.successVisible, executedOnTime = excluded.executedOnTime, successNote = excluded.successNote, completedAt = excluded.completedAt, completedBy = excluded.completedBy, managerNote = excluded.managerNote, reviewedBy = excluded.reviewedBy, dateReviewed = excluded.dateReviewed, updatedAt = CURRENT_TIMESTAMP"
           ).bind(
             id,
-            councilId,
+            ownerCouncilId,
             title,
             description,
             detailsMarkdown || '',
@@ -1030,9 +1106,66 @@ export default {
             await env.initiatives_db.batch(contributorStatements);
           }
 
+          if (Array.isArray(collaboratingCouncils)) {
+            const normalizedCollabs = normalizeCollaboratingCouncils(collaboratingCouncils, ownerCouncilId);
+            await env.initiatives_db.prepare("DELETE FROM initiative_collaborations WHERE initiativeId = ?").bind(id).run();
+            if (normalizedCollabs.length) {
+              await env.initiatives_db.batch(
+                normalizedCollabs.map(cid =>
+                  env.initiatives_db.prepare(
+                    "INSERT OR IGNORE INTO initiative_collaborations (initiativeId, councilId) VALUES (?, ?)"
+                  ).bind(id, cid)
+                )
+              );
+            }
+          }
+
           return json({ success: true });
         } catch (err) {
           return json({ error: "INITIATIVE_SAVE_FAILED", details: err.message }, 500);
+        }
+      }
+
+      // ─── 8.5 MANAGER: UPDATE COLLABORATING COUNCILS ───────────────────
+      if (path === "/api/initiatives/collaborators" && method === "POST") {
+        try {
+          if (!isManagerRequest(request)) {
+            return json({ error: "UNAUTHORIZED" }, 401);
+          }
+          await ensureInitiativeCollaborationSchema(env);
+          const { initiativeId, collaboratingCouncils = [] } = await request.json();
+          if (!initiativeId) {
+            return json({ error: "MISSING_INITIATIVE_ID" }, 400);
+          }
+          const existing = await env.initiatives_db.prepare(
+            "SELECT id, councilId FROM initiatives WHERE id = ?"
+          ).bind(initiativeId).first();
+          if (!existing) {
+            return json({ error: "INITIATIVE_NOT_FOUND" }, 404);
+          }
+
+          const normalizedCollabs = normalizeCollaboratingCouncils(collaboratingCouncils, existing.councilId);
+          await env.initiatives_db.prepare(
+            "DELETE FROM initiative_collaborations WHERE initiativeId = ?"
+          ).bind(initiativeId).run();
+
+          if (normalizedCollabs.length > 0) {
+            await env.initiatives_db.batch(
+              normalizedCollabs.map(cid =>
+                env.initiatives_db.prepare(
+                  "INSERT OR IGNORE INTO initiative_collaborations (initiativeId, councilId) VALUES (?, ?)"
+                ).bind(initiativeId, cid)
+              )
+            );
+          }
+
+          await env.initiatives_db.prepare(
+            "UPDATE initiatives SET updatedAt = CURRENT_TIMESTAMP WHERE id = ?"
+          ).bind(initiativeId).run();
+
+          return json({ success: true, collaboratingCouncils: normalizedCollabs });
+        } catch (err) {
+          return json({ error: "COLLABORATORS_UPDATE_FAILED", details: err.message }, 500);
         }
       }
 
@@ -1179,6 +1312,8 @@ export default {
           await ensureInitiativePeopleSchema(env);
           await env.initiatives_db.prepare("DELETE FROM initiative_lead_students WHERE initiativeId = ?").bind(initiativeId).run();
           await env.initiatives_db.prepare("DELETE FROM initiative_contributors WHERE initiativeId = ?").bind(initiativeId).run();
+          await ensureInitiativeCollaborationSchema(env);
+          await env.initiatives_db.prepare("DELETE FROM initiative_collaborations WHERE initiativeId = ?").bind(initiativeId).run();
 
           // Delete the initiative
           await env.initiatives_db.prepare("DELETE FROM initiatives WHERE id = ?").bind(initiativeId).run();
@@ -1230,6 +1365,8 @@ export default {
           await ensureInitiativePeopleSchema(env);
           await env.initiatives_db.prepare("DELETE FROM initiative_lead_students").run();
           await env.initiatives_db.prepare("DELETE FROM initiative_contributors").run();
+          await ensureInitiativeCollaborationSchema(env);
+          await env.initiatives_db.prepare("DELETE FROM initiative_collaborations").run();
           await env.resources_db.prepare("DELETE FROM padlets").run();
           await env.resources_db.prepare("DELETE FROM projects").run();
           await env.resources_db.prepare("DELETE FROM documents").run();
