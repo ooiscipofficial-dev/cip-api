@@ -59,6 +59,7 @@ const INITIATIVE_AUDIT_COLUMNS = {
 
 let councilFeedbackColumnReady = false;
 let councilCardThemeColumnReady = false;
+let councilIconColumnReady = false;
 
 async function ensureCouncilFeedbackColumn(env) {
   if (councilFeedbackColumnReady) return;
@@ -76,6 +77,15 @@ async function ensureCouncilCardThemeColumn(env) {
     await env.councils_db.prepare("ALTER TABLE councils ADD COLUMN cardTheme TEXT DEFAULT ''").run();
   }
   councilCardThemeColumnReady = true;
+}
+
+async function ensureCouncilIconColumn(env) {
+  if (councilIconColumnReady) return;
+  const { results = [] } = await env.councils_db.prepare("PRAGMA table_info(councils)").all();
+  if (!results.some(column => column.name === "iconUrl")) {
+    await env.councils_db.prepare("ALTER TABLE councils ADD COLUMN iconUrl TEXT DEFAULT ''").run();
+  }
+  councilIconColumnReady = true;
 }
 
 let initiativeAuditColumnsReady = false;
@@ -181,6 +191,16 @@ function isManagerRequest(request) {
   const auth = request.headers.get("Authorization") || "";
   const token = auth.replace(/^Bearer\s+/i, "").trim();
   return token.startsWith("mng_");
+}
+
+function isHocRequest(request) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.replace(/^Bearer\s+/i, "").trim();
+  return token.startsWith("hoc_");
+}
+
+function isPrivilegedRequest(request) {
+  return isManagerRequest(request) || isHocRequest(request);
 }
 
 function initiativeFingerprint(initiative) {
@@ -289,13 +309,76 @@ export default {
         return json({ success: false, error: "Invalid Credentials" }, 401);
       }
 
+      // ─── 2.5 AUTH: HEAD OF COUNCILS LOGIN ──────────────────────────────
+      if (path === "/api/login/hoc" && method === "POST") {
+        const { username, password } = await readBody();
+
+        if (username === "hoc" && password === "hoc-access-2026") {
+          return json({
+            success: true,
+            token: "hoc_" + Date.now(),
+            session: {
+              type: "hoc",
+              role: "hoc",
+              name: "Head of Councils",
+              username: "hoc",
+            }
+          });
+        }
+        return json({ success: false, error: "Invalid Head of Councils Credentials" }, 401);
+      }
+
+      // ─── 2.6 HEAD OF COUNCILS CUSTOM SECTIONS (EXCLUDED FROM SCORES) ───
+      if (path === "/api/hoc/sections" && method === "GET") {
+        try {
+          if (!isPrivilegedRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+          const row = await env.councils_db.prepare(
+            "SELECT mission FROM councils WHERE id = 'head-of-councils'"
+          ).first();
+          let sections = [];
+          if (row?.mission) {
+            try { sections = JSON.parse(row.mission); } catch { sections = []; }
+          }
+          return json({ sections: Array.isArray(sections) ? sections : [] });
+        } catch (err) {
+          return json({ error: "HOC_SECTIONS_FETCH_FAILED", details: err.message }, 500);
+        }
+      }
+
+      if (path === "/api/hoc/sections" && method === "POST") {
+        try {
+          if (!isPrivilegedRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+          const { sections = [] } = await readBody();
+          if (!Array.isArray(sections)) return json({ error: "INVALID_SECTIONS" }, 400);
+          await env.councils_db.prepare(
+            "INSERT INTO councils (id, name, mission, updatedAt) VALUES ('head-of-councils', 'Head of Councils', ?, CURRENT_TIMESTAMP) " +
+            "ON CONFLICT(id) DO UPDATE SET mission = excluded.mission, updatedAt = CURRENT_TIMESTAMP"
+          ).bind(JSON.stringify(sections)).run();
+          return json({ success: true, sections });
+        } catch (err) {
+          return json({ error: "HOC_SECTIONS_SAVE_FAILED", details: err.message }, 500);
+        }
+      }
+
+      // HOC sessions are read-only outside their own section editor.
+      if (isHocRequest(request)) {
+        const allowedHocRead = method === "GET" && [
+          "/api/councils/all",
+          "/api/council/data",
+          "/api/hoc/sections",
+        ].includes(path);
+        const allowedHocWrite = method === "POST" && path === "/api/hoc/sections";
+        if (!allowedHocRead && !allowedHocWrite) return json({ error: "HOC_READ_ONLY" }, 403);
+      }
+
       // ─── 3. GET ALL COUNCILS (BASIC) ───────────────────────────────────
       if (path === "/api/councils/all" && method === "GET") {
         try {
           await ensureCouncilFeedbackColumn(env);
           await ensureCouncilCardThemeColumn(env);
+          await ensureCouncilIconColumn(env);
           const { results } = await env.councils_db.prepare(
-            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme FROM councils WHERE id != 'system'"
+            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme, iconUrl FROM councils WHERE id NOT IN ('system', 'head-of-councils')"
           ).all();
           return json(results.reduce((acc, row) => ({ ...acc, [row.id]: row }), {}));
         } catch (err) {
@@ -387,9 +470,10 @@ export default {
         try {
           await ensureCouncilFeedbackColumn(env);
           await ensureCouncilCardThemeColumn(env);
+          await ensureCouncilIconColumn(env);
           // 1. Fetch all core councils
           const { results: councils } = await env.councils_db.prepare(
-            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme FROM councils WHERE id != 'system'"
+            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme, iconUrl FROM councils WHERE id NOT IN ('system', 'head-of-councils')"
           ).all();
 
           // 2. Fetch all related data in BULK (minimizing D1 roundtrips)
@@ -515,8 +599,9 @@ export default {
         try {
           await ensureCouncilFeedbackColumn(env);
           await ensureCouncilCardThemeColumn(env);
+          await ensureCouncilIconColumn(env);
           const council = await env.councils_db.prepare(
-            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme FROM councils WHERE id = ?"
+            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme, iconUrl FROM councils WHERE id = ?"
           ).bind(id).first();
 
           if (!council) {
@@ -676,6 +761,7 @@ export default {
               homepage: council.homepage,
               feedbackFormUrl: council.feedbackFormUrl || '',
               cardTheme: council.cardTheme || '',
+              iconUrl: council.iconUrl || '',
               name: council.name,
               color: council.color,
               googleEmail: council.googleEmail,
@@ -765,7 +851,8 @@ export default {
           const body = await request.json();
           await ensureCouncilFeedbackColumn(env);
           await ensureCouncilCardThemeColumn(env);
-          const { id, name, mission, achievement, homepage, feedbackFormUrl, cardTheme, color, googleEmail, info, padlets, mainProjectTitle, mainProjectProgress, mainProjectStatus } = body;
+          await ensureCouncilIconColumn(env);
+          const { id, name, mission, achievement, homepage, feedbackFormUrl, cardTheme, iconUrl, color, googleEmail, info, padlets, mainProjectTitle, mainProjectProgress, mainProjectStatus } = body;
 
           // Extract values from either top-level or info wrapper
           const councilName = name || info?.name || '';
@@ -777,6 +864,12 @@ export default {
           const councilCardTheme = rawCardTheme
             ? (typeof rawCardTheme === 'string' ? rawCardTheme : JSON.stringify(rawCardTheme))
             : '';
+          const councilIconUrl = iconUrl !== undefined ? String(iconUrl || '') : String(info?.iconUrl || '');
+          if (councilIconUrl) {
+            let parsedIconUrl;
+            try { parsedIconUrl = new URL(councilIconUrl); } catch { return json({ error: "INVALID_ICON_URL" }, 400); }
+            if (parsedIconUrl.protocol !== "https:") return json({ error: "INVALID_ICON_URL" }, 400);
+          }
           if (councilFeedbackFormUrl) {
             const formUrl = new URL(councilFeedbackFormUrl);
             if (formUrl.protocol !== "https:" || !(/(^|\.)google\.com$/i.test(formUrl.hostname) || formUrl.hostname === "forms.gle")) {
@@ -791,9 +884,9 @@ export default {
           const projStatus = mainProjectStatus || info?.mainProjectStatus || 'Not Started';
 
           await env.councils_db.prepare(
-            "INSERT INTO councils (id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) " +
-            "ON CONFLICT(id) DO UPDATE SET name = excluded.name, mission = excluded.mission, achievement = excluded.achievement, homepage = excluded.homepage, feedbackFormUrl = excluded.feedbackFormUrl, cardTheme = excluded.cardTheme, color = excluded.color, googleEmail = excluded.googleEmail, updatedAt = CURRENT_TIMESTAMP"
-          ).bind(id, councilName, councilColor, councilEmail, councilMission, councilAchievement, councilHomepage, councilFeedbackFormUrl, councilCardTheme).run();
+            "INSERT INTO councils (id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme, iconUrl, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) " +
+            "ON CONFLICT(id) DO UPDATE SET name = excluded.name, mission = excluded.mission, achievement = excluded.achievement, homepage = excluded.homepage, feedbackFormUrl = excluded.feedbackFormUrl, cardTheme = excluded.cardTheme, iconUrl = excluded.iconUrl, color = excluded.color, googleEmail = excluded.googleEmail, updatedAt = CURRENT_TIMESTAMP"
+          ).bind(id, councilName, councilColor, councilEmail, councilMission, councilAchievement, councilHomepage, councilFeedbackFormUrl, councilCardTheme, councilIconUrl).run();
 
           // Save Main Project
           if (title && title.trim() !== '') {
