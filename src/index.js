@@ -761,9 +761,10 @@ export default {
           const month = url.searchParams.get("month") || new Date().toISOString().slice(0, 7);
           if (!/^\d{4}-\d{2}$/.test(month)) return json({ error: "INVALID_MONTH" }, 400);
           const { results = [] } = await env.councils_db.prepare(
-            "SELECT a.*, COALESCE(NULLIF(a.actorRole, ''), c.role, a.actorType, 'Member') AS actorRole, councils.name AS councilName FROM activity_audit a LEFT JOIN credentials c ON c.councilId = a.councilId AND lower(c.username) = lower(a.actorUsername) LEFT JOIN councils ON councils.id = a.councilId WHERE strftime('%Y-%m', a.createdAt) = ? ORDER BY a.createdAt DESC, a.id DESC"
+            "SELECT a.*, COALESCE(NULLIF(a.actorRole, ''), c.role, a.actorType, 'Member') AS resolvedPosition, councils.name AS councilName FROM activity_audit a LEFT JOIN credentials c ON c.councilId = a.councilId AND lower(c.username) = lower(a.actorUsername) LEFT JOIN councils ON councils.id = a.councilId WHERE strftime('%Y-%m', a.createdAt) = ? ORDER BY a.createdAt DESC, a.id DESC"
           ).bind(month).all();
-          return json({ activity: results });
+          const hocVisible = results.filter(item => !['manager', 'teacher', 'hoc', 'hoc_secretary', 'admin'].includes(String(item.actorType || '').toLowerCase()) && !['manager', 'teacher', 'hoc', 'hoc_secretary', 'admin'].includes(String(item.resolvedPosition || item.actorRole || '').toLowerCase()));
+          return json({ activity: hocCouncilId ? hocVisible : results });
         } catch (err) { return json({ error: "ACTIVITY_MONTHLY_FAILED", details: err.message }, 500); }
       }
 
@@ -775,9 +776,10 @@ export default {
           const year = url.searchParams.get("year") || new Date().toISOString().slice(0, 4);
           if (!/^\d{4}$/.test(year)) return json({ error: "INVALID_YEAR" }, 400);
           const { results = [] } = await env.councils_db.prepare(
-            "SELECT a.*, COALESCE(NULLIF(a.actorRole, ''), c.role, a.actorType, 'Member') AS actorRole, councils.name AS councilName FROM activity_audit a LEFT JOIN credentials c ON c.councilId = a.councilId AND lower(c.username) = lower(a.actorUsername) LEFT JOIN councils ON councils.id = a.councilId WHERE strftime('%Y', a.createdAt) = ? ORDER BY a.createdAt DESC, a.id DESC"
+            "SELECT a.*, COALESCE(NULLIF(a.actorRole, ''), c.role, a.actorType, 'Member') AS resolvedPosition, councils.name AS councilName FROM activity_audit a LEFT JOIN credentials c ON c.councilId = a.councilId AND lower(c.username) = lower(a.actorUsername) LEFT JOIN councils ON councils.id = a.councilId WHERE strftime('%Y', a.createdAt) = ? ORDER BY a.createdAt DESC, a.id DESC"
           ).bind(year).all();
-          return json({ activity: results });
+          const hocVisible = results.filter(item => !['manager', 'teacher', 'hoc', 'hoc_secretary', 'admin'].includes(String(item.actorType || '').toLowerCase()) && !['manager', 'teacher', 'hoc', 'hoc_secretary', 'admin'].includes(String(item.resolvedPosition || item.actorRole || '').toLowerCase()));
+          return json({ activity: hocCouncilId ? hocVisible : results });
         } catch (err) { return json({ error: "ACTIVITY_YEARLY_FAILED", details: err.message }, 500); }
       }
 
