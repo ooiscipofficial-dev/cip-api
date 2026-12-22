@@ -36,6 +36,15 @@ CREATE TABLE credentials (
   FOREIGN KEY (councilId) REFERENCES councils(id) ON DELETE CASCADE
 );
 
+CREATE TABLE staff_credentials (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  staffType TEXT NOT NULL,
+  username TEXT NOT NULL UNIQUE,
+  password TEXT NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  createdAt DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE activity_audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   councilId TEXT,

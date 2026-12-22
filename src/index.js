@@ -60,6 +60,15 @@ const INITIATIVE_AUDIT_COLUMNS = {
 let councilFeedbackColumnReady = false;
 let councilCardThemeColumnReady = false;
 let councilIconColumnReady = false;
+let staffCredentialsSchemaReady = false;
+
+async function ensureStaffCredentialsSchema(env) {
+  if (staffCredentialsSchemaReady) return;
+  await env.councils_db.prepare(
+    "CREATE TABLE IF NOT EXISTS staff_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, staffType TEXT NOT NULL, username TEXT NOT NULL UNIQUE, password TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', createdAt DATETIME DEFAULT CURRENT_TIMESTAMP)"
+  ).run();
+  staffCredentialsSchemaReady = true;
+}
 
 async function ensureCouncilFeedbackColumn(env) {
   if (councilFeedbackColumnReady) return;
@@ -199,6 +208,16 @@ function isHocRequest(request) {
   return token.startsWith("hoc_");
 }
 
+function isTeacherRequest(request) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.replace(/^Bearer\s+/i, "").trim();
+  return token.startsWith("tch_");
+}
+
+function isManagerOrTeacherRequest(request) {
+  return isManagerRequest(request) || isTeacherRequest(request);
+}
+
 function isPrivilegedRequest(request) {
   return isManagerRequest(request) || isHocRequest(request);
 }
@@ -309,23 +328,103 @@ export default {
         return json({ success: false, error: "Invalid Credentials" }, 401);
       }
 
+      if (path === "/api/login/teacher" && method === "POST") {
+        const { username, password } = await readBody();
+        await ensureStaffCredentialsSchema(env);
+        const teacher = await env.councils_db.prepare(
+          "SELECT username, name FROM staff_credentials WHERE staffType = 'teacher' AND username = ? AND password = ?"
+        ).bind(String(username || "").trim(), String(password || "")).first();
+        if (!teacher) return json({ success: false, error: "Invalid teacher credentials" }, 401);
+        return json({ success: true, token: "tch_" + crypto.randomUUID(), session: { type: "teacher", role: "teacher", username: teacher.username, name: teacher.name || teacher.username } });
+      }
+
       // ─── 2.5 AUTH: HEAD OF COUNCILS LOGIN ──────────────────────────────
       if (path === "/api/login/hoc" && method === "POST") {
         const { username, password } = await readBody();
+        await ensureStaffCredentialsSchema(env);
+        let hoc = await env.councils_db.prepare(
+          "SELECT username, name FROM staff_credentials WHERE staffType = 'hoc' AND username = ? AND password = ?"
+        ).bind(String(username || "").trim(), String(password || "")).first();
 
-        if (username === "hoc" && password === "hoc-access-2026") {
-          return json({
-            success: true,
-            token: "hoc_" + Date.now(),
-            session: {
-              type: "hoc",
-              role: "hoc",
-              name: "Head of Councils",
-              username: "hoc",
-            }
-          });
+        // Seed the prior default once so the manager can replace it in Staff Credentials.
+        const anyHoc = await env.councils_db.prepare("SELECT id FROM staff_credentials WHERE staffType = 'hoc' LIMIT 1").first();
+        if (!anyHoc) {
+          await env.councils_db.prepare(
+            "INSERT INTO staff_credentials (staffType, username, password, name) VALUES ('hoc', 'hoc', 'hoc-access-2026', 'Head of Councils')"
+          ).run();
+          hoc = String(username || "").trim() === "hoc" && String(password || "") === "hoc-access-2026"
+            ? { username: "hoc", name: "Head of Councils" }
+            : null;
         }
+        if (hoc) return json({ success: true, token: "hoc_" + crypto.randomUUID(), session: { type: "hoc", role: "hoc", name: hoc.name || "Head of Councils", username: hoc.username } });
         return json({ success: false, error: "Invalid Head of Councils Credentials" }, 401);
+      }
+
+      if (path === "/api/hoc/credentials" && method === "GET") {
+        if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+        await ensureStaffCredentialsSchema(env);
+        let hoc = await env.councils_db.prepare(
+          "SELECT username, password, name FROM staff_credentials WHERE staffType = 'hoc' ORDER BY id ASC LIMIT 1"
+        ).first();
+        if (!hoc) {
+          await env.councils_db.prepare(
+            "INSERT INTO staff_credentials (staffType, username, password, name) VALUES ('hoc', 'hoc', 'hoc-access-2026', 'Head of Councils')"
+          ).run();
+          hoc = { username: "hoc", password: "hoc-access-2026", name: "Head of Councils" };
+        }
+        return json({ credential: hoc });
+      }
+
+      if (path === "/api/hoc/credentials" && method === "POST") {
+        if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+        const { username, password, name = "Head of Councils" } = await readBody();
+        const cleanUsername = String(username || "").trim();
+        const cleanPassword = String(password || "");
+        if (!cleanUsername || !cleanPassword) return json({ error: "USERNAME_AND_PASSWORD_REQUIRED" }, 400);
+        await ensureStaffCredentialsSchema(env);
+        try {
+          await env.councils_db.batch([
+            env.councils_db.prepare("DELETE FROM staff_credentials WHERE staffType = 'hoc'"),
+            env.councils_db.prepare(
+              "INSERT INTO staff_credentials (staffType, username, password, name) VALUES ('hoc', ?, ?, ?)"
+            ).bind(cleanUsername, cleanPassword, String(name || "Head of Councils").trim()),
+          ]);
+        } catch (error) {
+          return json({ error: "HOC_CREDENTIALS_SAVE_FAILED", details: error.message }, 400);
+        }
+        return json({ success: true, credential: { username: cleanUsername, name: String(name || "Head of Councils").trim() } });
+      }
+
+      if (path === "/api/teacher/credentials" && method === "GET") {
+        if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+        await ensureStaffCredentialsSchema(env);
+        const { results = [] } = await env.councils_db.prepare(
+          "SELECT id, username, password, name FROM staff_credentials WHERE staffType = 'teacher' ORDER BY name COLLATE NOCASE, id"
+        ).all();
+        return json({ credentials: results });
+      }
+
+      if (path === "/api/teacher/credentials" && method === "POST") {
+        if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+        const { credentials = [] } = await readBody();
+        if (!Array.isArray(credentials)) return json({ error: "INVALID_CREDENTIALS" }, 400);
+        const clean = credentials.map(item => ({
+          username: String(item?.username || "").trim(),
+          password: String(item?.password || ""),
+          name: String(item?.name || "").trim(),
+        })).filter(item => item.username && item.password);
+        if (new Set(clean.map(item => item.username.toLowerCase())).size !== clean.length) return json({ error: "DUPLICATE_USERNAME" }, 400);
+        await ensureStaffCredentialsSchema(env);
+        const statements = [env.councils_db.prepare("DELETE FROM staff_credentials WHERE staffType = 'teacher'")];
+        clean.forEach(item => statements.push(env.councils_db.prepare(
+          "INSERT INTO staff_credentials (staffType, username, password, name) VALUES ('teacher', ?, ?, ?)"
+        ).bind(item.username, item.password, item.name || item.username)));
+        try {
+          await env.councils_db.batch(statements);
+        } catch (error) {
+          return json({ error: "TEACHER_CREDENTIALS_SAVE_FAILED", details: error.message }, 400);
+        }
+        return json({ success: true, credentials: clean.map(({ username, name }) => ({ username, name })) });
       }
 
       // ─── 2.6 HEAD OF COUNCILS CUSTOM SECTIONS (EXCLUDED FROM SCORES) ───
@@ -371,6 +470,19 @@ export default {
         if (!allowedHocRead && !allowedHocWrite) return json({ error: "HOC_READ_ONLY" }, 403);
       }
 
+      if (isTeacherRequest(request)) {
+        const managerOnly = [
+          "/api/credentials/list",
+          "/api/credentials/save",
+          "/api/hoc/credentials",
+          "/api/teacher/credentials",
+          "/api/councils/create",
+          "/api/councils/delete",
+          "/api/system/wipe",
+        ].includes(path) || (path === "/api/system/settings" && method === "POST");
+        if (managerOnly) return json({ error: "TEACHER_ACCESS_RESTRICTED" }, 403);
+      }
+
       // ─── 3. GET ALL COUNCILS (BASIC) ───────────────────────────────────
       if (path === "/api/councils/all" && method === "GET") {
         try {
@@ -400,7 +512,7 @@ export default {
 
       if (path === "/api/activity/list" && method === "GET") {
         try {
-          if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+          if (!isManagerOrTeacherRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
           await ensureActivityAuditSchema(env);
           const { results = [] } = await env.councils_db.prepare(
             "SELECT * FROM activity_audit ORDER BY createdAt DESC, id DESC LIMIT 500"
@@ -411,7 +523,7 @@ export default {
 
       if (path === "/api/activity/monthly" && method === "GET") {
         try {
-          if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+          if (!isManagerOrTeacherRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
           await ensureActivityAuditSchema(env);
           const month = url.searchParams.get("month") || new Date().toISOString().slice(0, 7);
           if (!/^\d{4}-\d{2}$/.test(month)) return json({ error: "INVALID_MONTH" }, 400);
@@ -424,7 +536,7 @@ export default {
 
       if (path === "/api/activity/yearly" && method === "GET") {
         try {
-          if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+          if (!isManagerOrTeacherRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
           await ensureActivityAuditSchema(env);
           const year = url.searchParams.get("year") || new Date().toISOString().slice(0, 4);
           if (!/^\d{4}$/.test(year)) return json({ error: "INVALID_YEAR" }, 400);
@@ -815,6 +927,7 @@ export default {
       // ─── 4.6 SAVE SYSTEM SETTINGS ──────────────────────────────────────
       if (path === "/api/system/settings" && method === "POST") {
         try {
+          if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
           const incoming = await request.json();
           const existing = await env.councils_db.prepare(
             "SELECT mission FROM councils WHERE id = 'system'"
@@ -1256,7 +1369,7 @@ export default {
       // ─── 8.5 MANAGER: UPDATE COLLABORATING COUNCILS ───────────────────
       if (path === "/api/initiatives/collaborators" && method === "POST") {
         try {
-          if (!isManagerRequest(request)) {
+          if (!isManagerOrTeacherRequest(request)) {
             return json({ error: "UNAUTHORIZED" }, 401);
           }
           await ensureInitiativeCollaborationSchema(env);
@@ -1481,6 +1594,7 @@ export default {
       // ─── 14. SYSTEM WIPE ─────────────────────────────────────────────────
       if (path === "/api/system/wipe" && method === "POST") {
         try {
+          if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
           await env.councils_db.prepare("DELETE FROM councils").run();
           await env.councils_db.prepare("DELETE FROM members").run();
           await env.councils_db.prepare("DELETE FROM credentials").run();
