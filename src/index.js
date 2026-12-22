@@ -444,24 +444,27 @@ export default {
         const { credentials = [] } = await readBody();
         if (!Array.isArray(credentials)) return json({ error: "INVALID_CREDENTIALS" }, 400);
         const clean = credentials.map(item => ({
+          id: Number.isInteger(Number(item?.id)) && !String(item?.id || '').startsWith('slot-') ? Number(item.id) : null,
           staffType: item?.staffType === 'hoc_secretary' ? 'hoc_secretary' : 'hoc',
           username: String(item?.username || '').trim(),
           password: String(item?.password || ''),
           name: String(item?.name || '').trim(),
-        }));
-        if (clean.length !== 4 || clean.filter(item => item.staffType === 'hoc').length !== 2 || clean.filter(item => item.staffType === 'hoc_secretary').length !== 2 || clean.some(item => !item.username || !item.password || !item.name)) return json({ error: "FOUR_HOC_CREDENTIALS_REQUIRED" }, 400);
+        })).filter(item => item.name || item.username || item.password);
+        if (!clean.length || clean.some(item => !item.username || !item.password || !item.name)) return json({ error: "COMPLETE_AT_LEAST_ONE_HOC_ACCOUNT" }, 400);
         if (new Set(clean.map(item => item.username.toLowerCase())).size !== clean.length) return json({ error: "DUPLICATE_USERNAME" }, 400);
         await ensureStaffCredentialsSchema(env);
         try {
-          const statements = [env.councils_db.prepare("DELETE FROM staff_credentials WHERE staffType IN ('hoc', 'hoc_secretary')")];
-          clean.forEach(item => statements.push(env.councils_db.prepare(
-            "INSERT INTO staff_credentials (staffType, username, password, name) VALUES (?, ?, ?, ?)"
-          ).bind(item.staffType, item.username, item.password, item.name)));
+          const statements = [];
+          clean.forEach(item => statements.push(item.id
+            ? env.councils_db.prepare("UPDATE staff_credentials SET username = ?, password = ?, name = ? WHERE id = ? AND staffType = ?")
+                .bind(item.username, item.password, item.name, item.id, item.staffType)
+            : env.councils_db.prepare("INSERT INTO staff_credentials (staffType, username, password, name) VALUES (?, ?, ?, ?)")
+                .bind(item.staffType, item.username, item.password, item.name)));
           await env.councils_db.batch(statements);
         } catch (error) {
           return json({ error: "HOC_CREDENTIALS_SAVE_FAILED", details: error.message }, 400);
         }
-        return json({ success: true, credentials: clean });
+        return json({ success: true });
       }
 
       if (path === "/api/teacher/credentials" && method === "GET") {
