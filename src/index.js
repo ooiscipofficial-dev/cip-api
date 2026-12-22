@@ -58,6 +58,7 @@ const INITIATIVE_AUDIT_COLUMNS = {
 };
 
 let councilFeedbackColumnReady = false;
+let councilCardThemeColumnReady = false;
 
 async function ensureCouncilFeedbackColumn(env) {
   if (councilFeedbackColumnReady) return;
@@ -66,6 +67,15 @@ async function ensureCouncilFeedbackColumn(env) {
     await env.councils_db.prepare("ALTER TABLE councils ADD COLUMN feedbackFormUrl TEXT DEFAULT ''").run();
   }
   councilFeedbackColumnReady = true;
+}
+
+async function ensureCouncilCardThemeColumn(env) {
+  if (councilCardThemeColumnReady) return;
+  const { results = [] } = await env.councils_db.prepare("PRAGMA table_info(councils)").all();
+  if (!results.some(column => column.name === "cardTheme")) {
+    await env.councils_db.prepare("ALTER TABLE councils ADD COLUMN cardTheme TEXT DEFAULT ''").run();
+  }
+  councilCardThemeColumnReady = true;
 }
 
 let initiativeAuditColumnsReady = false;
@@ -283,8 +293,9 @@ export default {
       if (path === "/api/councils/all" && method === "GET") {
         try {
           await ensureCouncilFeedbackColumn(env);
+          await ensureCouncilCardThemeColumn(env);
           const { results } = await env.councils_db.prepare(
-            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl FROM councils WHERE id != 'system'"
+            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme FROM councils WHERE id != 'system'"
           ).all();
           return json(results.reduce((acc, row) => ({ ...acc, [row.id]: row }), {}));
         } catch (err) {
@@ -328,6 +339,19 @@ export default {
         } catch (err) { return json({ error: "ACTIVITY_MONTHLY_FAILED", details: err.message }, 500); }
       }
 
+      if (path === "/api/activity/yearly" && method === "GET") {
+        try {
+          if (!isManagerRequest(request)) return json({ error: "UNAUTHORIZED" }, 401);
+          await ensureActivityAuditSchema(env);
+          const year = url.searchParams.get("year") || new Date().toISOString().slice(0, 4);
+          if (!/^\d{4}$/.test(year)) return json({ error: "INVALID_YEAR" }, 400);
+          const { results = [] } = await env.councils_db.prepare(
+            "SELECT * FROM activity_audit WHERE strftime('%Y', createdAt) = ? ORDER BY createdAt DESC, id DESC"
+          ).bind(year).all();
+          return json({ activity: results });
+        } catch (err) { return json({ error: "ACTIVITY_YEARLY_FAILED", details: err.message }, 500); }
+      }
+
       if (path === "/api/drive/link" && method === "GET") {
         try {
           await ensureDriveLinksSchema(env);
@@ -362,9 +386,10 @@ export default {
       if (path.endsWith("/api/councils/full") || path.endsWith("/councils/full")) {
         try {
           await ensureCouncilFeedbackColumn(env);
+          await ensureCouncilCardThemeColumn(env);
           // 1. Fetch all core councils
           const { results: councils } = await env.councils_db.prepare(
-            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl FROM councils WHERE id != 'system'"
+            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme FROM councils WHERE id != 'system'"
           ).all();
 
           // 2. Fetch all related data in BULK (minimizing D1 roundtrips)
@@ -489,8 +514,9 @@ export default {
 
         try {
           await ensureCouncilFeedbackColumn(env);
+          await ensureCouncilCardThemeColumn(env);
           const council = await env.councils_db.prepare(
-            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl FROM councils WHERE id = ?"
+            "SELECT id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme FROM councils WHERE id = ?"
           ).bind(id).first();
 
           if (!council) {
@@ -649,6 +675,7 @@ export default {
               achievement: council.achievement,
               homepage: council.homepage,
               feedbackFormUrl: council.feedbackFormUrl || '',
+              cardTheme: council.cardTheme || '',
               name: council.name,
               color: council.color,
               googleEmail: council.googleEmail,
@@ -737,7 +764,8 @@ export default {
         try {
           const body = await request.json();
           await ensureCouncilFeedbackColumn(env);
-          const { id, name, mission, achievement, homepage, feedbackFormUrl, color, googleEmail, info, padlets, mainProjectTitle, mainProjectProgress, mainProjectStatus } = body;
+          await ensureCouncilCardThemeColumn(env);
+          const { id, name, mission, achievement, homepage, feedbackFormUrl, cardTheme, color, googleEmail, info, padlets, mainProjectTitle, mainProjectProgress, mainProjectStatus } = body;
 
           // Extract values from either top-level or info wrapper
           const councilName = name || info?.name || '';
@@ -745,6 +773,10 @@ export default {
           const councilAchievement = achievement || info?.achievement || '';
           const councilHomepage = homepage || info?.homepage || '';
           const councilFeedbackFormUrl = feedbackFormUrl || info?.feedbackFormUrl || '';
+          const rawCardTheme = cardTheme !== undefined ? cardTheme : info?.cardTheme;
+          const councilCardTheme = rawCardTheme
+            ? (typeof rawCardTheme === 'string' ? rawCardTheme : JSON.stringify(rawCardTheme))
+            : '';
           if (councilFeedbackFormUrl) {
             const formUrl = new URL(councilFeedbackFormUrl);
             if (formUrl.protocol !== "https:" || !(/(^|\.)google\.com$/i.test(formUrl.hostname) || formUrl.hostname === "forms.gle")) {
@@ -759,9 +791,9 @@ export default {
           const projStatus = mainProjectStatus || info?.mainProjectStatus || 'Not Started';
 
           await env.councils_db.prepare(
-            "INSERT INTO councils (id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) " +
-            "ON CONFLICT(id) DO UPDATE SET name = excluded.name, mission = excluded.mission, achievement = excluded.achievement, homepage = excluded.homepage, feedbackFormUrl = excluded.feedbackFormUrl, color = excluded.color, googleEmail = excluded.googleEmail, updatedAt = CURRENT_TIMESTAMP"
-          ).bind(id, councilName, councilColor, councilEmail, councilMission, councilAchievement, councilHomepage, councilFeedbackFormUrl).run();
+            "INSERT INTO councils (id, name, color, googleEmail, mission, achievement, homepage, feedbackFormUrl, cardTheme, updatedAt) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) " +
+            "ON CONFLICT(id) DO UPDATE SET name = excluded.name, mission = excluded.mission, achievement = excluded.achievement, homepage = excluded.homepage, feedbackFormUrl = excluded.feedbackFormUrl, cardTheme = excluded.cardTheme, color = excluded.color, googleEmail = excluded.googleEmail, updatedAt = CURRENT_TIMESTAMP"
+          ).bind(id, councilName, councilColor, councilEmail, councilMission, councilAchievement, councilHomepage, councilFeedbackFormUrl, councilCardTheme).run();
 
           // Save Main Project
           if (title && title.trim() !== '') {
